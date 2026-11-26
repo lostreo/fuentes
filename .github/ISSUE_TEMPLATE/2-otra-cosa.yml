@@ -1,0 +1,62 @@
+# Formulario de incidencias de lostreo/fuentes: lo que no es un juego —la app fuera de una partida, una idea, el código fuente— (fila 20
+# de docs/roadmap/beta.md). Por él se pide también el fuente que falte (la oferta del README). Lo comprueba plantillas_incidencias.py.
+name: "Something else · Otra cosa"
+description: "The app outside a game, an idea, or the source code. · La app fuera de un juego, una idea o el código fuente."
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Don't paste logs, and don't post anything that shows your account names, your email, your folders or your phone's name, not even in a screenshot. If it's about a game, use the other form: A game doesn't work.
+
+        **Esta página es pública.** No pegues logs, ni nada en lo que salgan tus cuentas, tu correo, tus carpetas o el nombre de tu móvil, tampoco en una captura. Si es de un juego, usa el otro formulario: Un juego no funciona.
+  - type: dropdown
+    id: tema
+    attributes:
+      label: "What it's about · De qué va"
+      options:
+        - "Connecting a store (GOG, Epic, Steam) · Conectar una tienda (GOG, Epic, Steam)"
+        - "Downloading or installing · Descargar o instalar"
+        - "The Library or a game's page · La Biblioteca o la ficha de un juego"
+        - "Controller or keyboard outside a game · El mando o el teclado fuera de un juego"
+        - "Accessibility · La accesibilidad"
+        - "Android Verified"
+        - "The source code or the licenses · El código fuente o las licencias"
+        - "An idea · Una idea"
+        - "Something else · Otra cosa"
+    validations:
+      required: true
+  - type: textarea
+    id: que_paso
+    attributes:
+      label: "What happened, or what you'd like · Qué pasó, o qué te gustaría"
+      description: "What you did, what you expected and what you saw. · Qué hiciste, qué esperabas y qué viste."
+    validations:
+      required: true
+  - type: input
+    id: modelo
+    attributes:
+      label: "Phone model · Modelo del móvil"
+      description: "If it's about the app: MODEL, in Profile › Hardware diagnostics. · Si es de la app: MODELO, en Perfil › Diagnóstico de hardware."
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: "Lostreo version · Versión de Lostreo"
+      description: "Settings › About Lostreo › Version. · Configuración › Acerca de Lostreo › Versión."
+    validations:
+      required: false
+  - type: input
+    id: informe
+    attributes:
+      label: "Report code · Código del informe"
+      description: "If you sent a session report about it: the code the app showed. · Si enviaste un informe de la partida sobre esto: el código que enseñó la app."
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacidad
+    attributes:
+      label: "Privacy · Privacidad"
+      options:
+        - label: "I haven't pasted logs, account names, emails or anything that identifies me. · No he pegado logs, cuentas, correos ni nada que me identifique."
+          required: true

@@ -1,0 +1,17 @@
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -1967,6 +1967,14 @@
+         hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE);
+     else if (shared)
+         hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED, TRUE);
++    else if (reader->flags & SOURCE_READER_DXGI_DEVICE_MANAGER)
++        /* Play GameSpace (#73): this allocator only holds the copy Wine makes of what the last
++         * transform returned. On Windows the application gets the transform samples themselves,
++         * and may have asked for them to be shareable through the transform output stream
++         * attributes, after this allocator was set up. Unity does, and opens the texture from
++         * another device: with a copy that cannot be shared, IDXGIResource::GetSharedHandle
++         * returns NULL and the video stays black. Make the copy shareable. */
++        hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE);
+ 
+     return hr;
+ }

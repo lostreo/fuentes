@@ -1,0 +1,96 @@
+From f7fcf5ea8b2b31783e75479d2e9b61e640ed192c Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Tue, 6 Oct 2026 15:53:17 +0000
+Subject: [PATCH 1/4] [vkd3d-proton] Lostreo: accept
+ VK_KHR_vertex_attribute_divisor
+
+Mali drivers (Mali-G715 r54, Pixel 9, through Vortek) expose
+VK_KHR_vertex_attribute_divisor but not the EXT extension it was
+promoted from, so vkd3d-proton 3.0.1 refused the device: "Lacking
+support for VK_EXT_vertex_attribute_divisor", and no D3D12 game could
+start.
+
+Use the KHR extension when the EXT one is missing; with both, nothing
+changes. The features struct and the pipeline divisor struct share
+their sType with the EXT ones, the properties struct does not: query
+it separately and take maxVertexAttribDivisor from it.
+
+Lostreo task #227.
+---
+ libs/vkd3d/device.c        | 18 ++++++++++++++++++
+ libs/vkd3d/vkd3d_private.h |  2 ++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 63a82c3..43ee72c 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -68,6 +68,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+     /* KHR extensions */
+     VK_EXTENSION(KHR_PUSH_DESCRIPTOR, KHR_push_descriptor),
+     VK_EXTENSION(KHR_PIPELINE_LIBRARY, KHR_pipeline_library),
++    VK_EXTENSION(KHR_VERTEX_ATTRIBUTE_DIVISOR, KHR_vertex_attribute_divisor),
+     VK_EXTENSION_DISABLE_COND(KHR_RAY_TRACING_PIPELINE, KHR_ray_tracing_pipeline, VKD3D_CONFIG_FLAG_NO_DXR),
+     VK_EXTENSION_DISABLE_COND(KHR_ACCELERATION_STRUCTURE, KHR_acceleration_structure, VKD3D_CONFIG_FLAG_NO_DXR),
+     VK_EXTENSION_DISABLE_COND(KHR_DEFERRED_HOST_OPERATIONS, KHR_deferred_host_operations, VKD3D_CONFIG_FLAG_NO_DXR),
+@@ -2082,6 +2083,14 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
+         info->vertex_divisor_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT;
+         vk_prepend_struct(&info->properties2, &info->vertex_divisor_properties);
+     }
++    else if (vulkan_info->KHR_vertex_attribute_divisor)
++    {
++        /* The features struct and its sType are shared with the EXT extension; the properties struct is not. */
++        info->vertex_divisor_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR;
++        vk_prepend_struct(&info->features2, &info->vertex_divisor_features);
++        info->vertex_divisor_properties_khr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
++        vk_prepend_struct(&info->properties2, &info->vertex_divisor_properties_khr);
++    }
+ 
+     if (vulkan_info->EXT_extended_dynamic_state2)
+     {
+@@ -2990,6 +2999,10 @@ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
+     if (get_spec_version(vk_extensions, count, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) < 3)
+         vulkan_info->EXT_vertex_attribute_divisor = false;
+ 
++    /* The KHR extension is the EXT one promoted. Some drivers (Mali) only expose the KHR one; use it only then. */
++    if (vulkan_info->EXT_vertex_attribute_divisor)
++        vulkan_info->KHR_vertex_attribute_divisor = false;
++
+     vulkan_info->supports_cubin_64bit = vulkan_info->NVX_binary_import && vulkan_info->NVX_image_view_handle &&
+             get_spec_version(vk_extensions, count, VK_NVX_BINARY_IMPORT_EXTENSION_NAME) >= 2 &&
+             get_spec_version(vk_extensions, count, VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME) >= 3;
+@@ -3154,6 +3167,11 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+     vulkan_info->device_limits = physical_device_info->properties2.properties.limits;
+     vulkan_info->sparse_properties = physical_device_info->properties2.properties.sparseProperties;
+     vulkan_info->rasterization_stream = physical_device_info->xfb_properties.transformFeedbackRasterizationStreamSelect;
++    if (vulkan_info->KHR_vertex_attribute_divisor)
++    {
++        physical_device_info->vertex_divisor_properties.maxVertexAttribDivisor =
++                physical_device_info->vertex_divisor_properties_khr.maxVertexAttribDivisor;
++    }
+     vulkan_info->max_vertex_attrib_divisor = max(physical_device_info->vertex_divisor_properties.maxVertexAttribDivisor, 1);
+ 
+     if (!physical_device_info->conditional_rendering_features.conditionalRendering)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 63154f9..a6c7e4a 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -164,6 +164,7 @@ struct vkd3d_vulkan_info
+     bool EXT_shader_stencil_export;
+     bool EXT_transform_feedback;
+     bool EXT_vertex_attribute_divisor;
++    bool KHR_vertex_attribute_divisor;
+     bool EXT_extended_dynamic_state2;
+     bool EXT_extended_dynamic_state3;
+     bool EXT_external_memory_host;
+@@ -5017,6 +5018,7 @@ struct vkd3d_physical_device_info
+     VkPhysicalDevicePushDescriptorPropertiesKHR push_descriptor_properties;
+     VkPhysicalDeviceTransformFeedbackPropertiesEXT xfb_properties;
+     VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT vertex_divisor_properties;
++    VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR vertex_divisor_properties_khr;
+     VkPhysicalDeviceCustomBorderColorPropertiesEXT custom_border_color_properties;
+     VkPhysicalDeviceShaderCorePropertiesAMD shader_core_properties;
+     VkPhysicalDeviceShaderCoreProperties2AMD shader_core_properties2;
+-- 
+2.43.0
+

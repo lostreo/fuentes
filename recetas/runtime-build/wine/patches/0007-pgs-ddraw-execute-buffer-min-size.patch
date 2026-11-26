@@ -1,0 +1,63 @@
+--- a/dlls/ddraw/ddraw_private.h
++++ b/dlls/ddraw/ddraw_private.h
+@@ -567,6 +567,9 @@
+      * data buffer
+      */
+     BOOL                 need_free;
++    /* Size of the data buffer we allocated, which can be larger than
++     * desc.dwBufferSize; 0 if the application gave it. */
++    DWORD                alloc_size;
+ };
+ 
+ HRESULT d3d_execute_buffer_init(struct d3d_execute_buffer *execute_buffer,
+--- a/dlls/ddraw/executebuffer.c
++++ b/dlls/ddraw/executebuffer.c
+@@ -22,6 +22,14 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ddraw);
+ 
++/* Play GameSpace (#114): the smallest data buffer we allocate for an execute buffer. MDK sizes its execute
++ * buffer from D3DDEVICEDESC.dwMaxVertexCount as if it were a byte count (2048 bytes with our caps), but lays it
++ * out for 1024 vertices followed by the instructions, up to ~33 KiB, so it wrote past our allocation and
++ * corrupted whatever came after it on the heap: its DirectInput mouse device, and the game crashed when the
++ * level loaded. 64 KiB is the size MDK uses when the driver reports neither limit. The size reported back to
++ * the application stays the one it asked for. */
++#define EXECUTE_BUFFER_MIN_ALLOC 0x10000
++
+ /*****************************************************************************
+  * _dump_executedata
+  * _dump_D3DEXECUTEBUFFERDESC
+@@ -538,6 +546,14 @@
+     dwSize = desc->dwSize;
+     memcpy(desc, &buffer->desc, dwSize);
+ 
++    /* Play GameSpace (#114): what we allocated beyond the requested size is not the application's, and a
++     * well-behaved one never touches it. MDK does, and writes only the low byte of each D3DSTATE type (its enums
++     * are one byte), relying on its own memset of the whole buffer to have cleared the rest; its memset covers
++     * only the size it asked for. Clear the extra space on every Lock, as its 64 KiB buffer was on Windows. */
++    if (buffer->alloc_size > buffer->desc.dwBufferSize)
++        memset((BYTE *)buffer->desc.lpData + buffer->desc.dwBufferSize, 0,
++                buffer->alloc_size - buffer->desc.dwBufferSize);
++
+     if (TRACE_ON(ddraw))
+     {
+         TRACE("  Returning description :\n");
+@@ -582,7 +598,7 @@
+     struct wined3d_map_desc map_desc;
+     struct wined3d_box box = {0};
+     HRESULT hr;
+-    DWORD buf_size = buffer->desc.dwBufferSize, copy_size;
++    DWORD buf_size = buffer->alloc_size ? buffer->alloc_size : buffer->desc.dwBufferSize, copy_size;
+ 
+     TRACE("iface %p, data %p.\n", iface, data);
+ 
+@@ -775,7 +791,8 @@
+     if (!execute_buffer->desc.lpData && execute_buffer->desc.dwBufferSize)
+     {
+         execute_buffer->need_free = TRUE;
+-        if (!(execute_buffer->desc.lpData = calloc(1, execute_buffer->desc.dwBufferSize)))
++        execute_buffer->alloc_size = max(execute_buffer->desc.dwBufferSize, EXECUTE_BUFFER_MIN_ALLOC);
++        if (!(execute_buffer->desc.lpData = calloc(1, execute_buffer->alloc_size)))
+         {
+             ERR("Failed to allocate execute buffer data.\n");
+             return DDERR_OUTOFMEMORY;

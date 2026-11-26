@@ -1,0 +1,86 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] windows.ui: return the text scale factor, and accept the change events
+
+Unity's App UI native plugin (AppUINativePlugin.dll, C++/WinRT) reads UISettings.TextScaleFactor and subscribes to
+TextScaleFactorChanged, ColorValuesChanged and AccessibilitySettings.HighContrastChanged when it starts. C++/WinRT
+turns a failed HRESULT into an exception, the plugin does not catch it, and the game aborts: "fixme:ui:
+uisettings2_get_TextScaleFactor stub!" and then exit code 99, in Unity 6 games such as the Coal Duty and Haunted Paws
+demos (#237).
+
+get_TextScaleFactor returns what Windows stores, as a percentage from 100 to 225, in
+HKCU\Software\Microsoft\Accessibility\TextScaleFactor, and 1 without it. The change events are accepted with a dummy
+token and never raised, as Wine already does for ColorValuesChanged, AdvancedEffectsEnabledChanged and
+AutoHideScrollBarsChanged.
+
+--- a/dlls/windows.ui/accessibilitysettings.c
++++ b/dlls/windows.ui/accessibilitysettings.c
+@@ -21,6 +21,8 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++static EventRegistrationToken dummy_cookie = {.value = 0xdeadbeef};
+ 
+ struct accessibilitysettings
+ {
+@@ -122,14 +124,15 @@
+                                                                     EventRegistrationToken *cookie)
+ {
+     FIXME("iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie);
+-    return E_NOTIMPL;
++    *cookie = dummy_cookie;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI accessibilitysettings_remove_HighContrastChanged(IAccessibilitySettings *iface,
+                                                                        EventRegistrationToken cookie)
+ {
+     FIXME("iface %p, cookie %I64x stub!\n", iface, cookie.value);
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const struct IAccessibilitySettingsVtbl accessibilitysettings_vtbl =
+--- a/dlls/windows.ui/uisettings.c
++++ b/dlls/windows.ui/uisettings.c
+@@ -234,21 +234,36 @@
+ 
+ static HRESULT WINAPI uisettings2_get_TextScaleFactor( IUISettings2 *iface, DOUBLE *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    DWORD scale = 100, len = sizeof(scale), type;
++    HKEY hkey;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    /* [pgs] Windows keeps it as a percentage, 100 to 225, in HKCU\Software\Microsoft\Accessibility\TextScaleFactor;
++     * without it, 1. */
++    if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", 0, KEY_QUERY_VALUE, &hkey ))
++    {
++        if (RegQueryValueExW( hkey, L"TextScaleFactor", NULL, &type, (BYTE *)&scale, &len ) || type != REG_DWORD ||
++            scale < 100 || scale > 225)
++            scale = 100;
++        RegCloseKey( hkey );
++    }
++    *value = scale / 100.0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings2_add_TextScaleFactorChanged( IUISettings2 *iface, ITypedEventHandler_UISettings_IInspectable *handler,
+         EventRegistrationToken *cookie )
+ {
+     FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    return E_NOTIMPL;
++    *cookie = dummy_cookie;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings2_remove_TextScaleFactorChanged( IUISettings2 *iface, EventRegistrationToken cookie )
+ {
+     FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const struct IUISettings2Vtbl uisettings2_vtbl =

@@ -1,0 +1,35 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] nsiproxy: read the IPv4 routes from PGS_NET_ROUTE when /proc/net/route is unreadable
+
+Android does not let an app read /proc/net/route, and since 0005-pgs the IPv4 forward table only had the loopback routes.
+With no default route, no adapter had a gateway, so InternetGetConnectedState() returned FALSE with
+INTERNET_CONNECTION_OFFLINE, the Network List Manager reported local connectivity only (NLM_CONNECTIVITY_IPV4_LOCALNETWORK)
+and GetBestRoute() failed with ERROR_HOST_UNREACHABLE, while DNS, TCP, HTTP and HTTPS all worked. A game that asks before
+connecting stopped there: My Singing Monsters, «This game requires an active internet connection» (#241).
+
+The app does know the routes of the active network (LinkProperties); it writes the IPv4 ones before each game, in the
+/proc/net/route format, to a file named by PGS_NET_ROUTE. When /proc/net/route cannot be opened, that file is read
+instead, with the same parser. Without the variable or the file, the loopback routes only, as before.
+
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1647,8 +1647,17 @@
+          * routes and go on without the rest, as ipv6_forward_enumerate_all() does with ipv6_route. */
+         if (!(fp = fopen( "/proc/net/route", "r" )))
+         {
+-            WARN( "cannot read /proc/net/route, only the loopback routes\n" );
+-            goto no_proc_route;
++            /* Play GameSpace (#241): the routes that Android does give the app (LinkProperties), written by the app
++             * in the same format to the file in PGS_NET_ROUTE. Without a default route no adapter has a gateway,
++             * and InternetGetConnectedState() and the Network List Manager say there is no internet. */
++            const char *alt = getenv( "PGS_NET_ROUTE" );
++
++            if (!alt || !*alt || !(fp = fopen( alt, "r" )))
++            {
++                WARN( "cannot read /proc/net/route, only the loopback routes\n" );
++                goto no_proc_route;
++            }
++            TRACE( "routes from %s\n", debugstr_a( alt ) );
+         }
+
+         /* skip header line */

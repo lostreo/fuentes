@@ -1,0 +1,92 @@
+# El asset de vkd3d-proton
+
+`vkd3d.tar.gz` lleva las DLL de **vkd3d-proton 3.0.1, compiladas por nosotros desde su etiqueta con ocho parches nuestros, y
+uno más en su submódulo dxil-spirv** (versión `3.0.1-pgs`, #227, #228, #282, #300 y #303): el
+`d3d12.dll` y el `d3d12core.dll` de 64 y de 32 bits, que la app despliega en `files/runtime/vkd3d/` y copia al prefijo de Wine
+en cada lanzamiento —las de 64 a `system32` y las de 32 a `syswow64`, como DXVK—. No se versiona (va en
+`apps/android-shell/app/src/main/assets/runtime/`, que está en `.gitignore`); esta es la receta para rehacerlo (tarea #203).
+
+## Cómo se usa
+
+```bash
+docker build -t pgs-vkd3d-build runtime-build/vkd3d-proton
+```
+
+```bash
+docker run --rm -v "<salida>:/out" pgs-vkd3d-build
+```
+
+En este PC, Avast intercepta el HTTPS y el `git` del contenedor no se fía de su raíz («server certificate verification failed»):
+se le da en PEM, sacada del almacén de Windows (`Cert:\LocalMachine\Root`, «Avast Web/Mail Shield Root»), con
+`-e GIT_SSL_CAINFO=/certs/avast.pem -v "<carpeta con avast.pem>:/certs:ro"` en el `docker run` (#303); sin tocar el sistema.
+
+Deja `<salida>/vkd3d.tar.gz`, que va a `apps/android-shell/app/src/main/assets/runtime/`. La receta clona la etiqueta `v3.0.1`
+de [HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), **se para si no apunta al commit
+`3b10bd7a`** —lo medido en los móviles es de ese árbol—, aplica [patches/](patches/) con `git am` y los de
+[patches/dxil-spirv/](patches/dxil-spirv/) con `git am` dentro de ese submódulo (en la raíz no se ven sus ficheros), compila con
+`package-release.sh` y empaqueta de forma determinista (orden, dueño, permisos y fechas fijos). El 2026-10-06, dos
+compilaciones sin parches dieron las mismas DLL (los mismos tamaños; byte a byte, sin comparar); con los cuatro parches, el
+paquete medía 5.041.533 B; con los seis (2026-10-12, #228), 5.041.937 B (sha256 `856ab3e4…`), y con los siete (2026-10-16,
+#282), 5.041.918 B (sha256 `578e1456…`); con el de dxil-spirv (2026-10-22, #300), 5.041.931 B (sha256 `68817743…`); y con
+el `0008` (2026-10-24, #303), 5.042.245 B (sha256 `3a84dcef…`).
+
+**No hay que tocar nada más en la app.** Gradle empaqueta el sha256 del asset como `runtime/vkd3d.id` (tarea `vkd3dId`), y la
+app, si no coincide con el del instalado, lo vuelve a extraer (`provisionVkd3dFromAssets`). El lanzador copia las DLL al
+prefijo si su contenido cambia (`cmp`), y `WINEDLLOVERRIDES` las pone como nativas (`d3d12,d3d12core=n,b`): sin ellas en el
+prefijo, caen a las de Wine, como antes.
+
+## Por qué vkd3d-proton
+
+El `d3d12` de Wine 11.0 no se entiende con el `dxgi` de DXVK, que va para todos los juegos: pide al adaptador una interfaz de
+Wine que el de DXVK no tiene, y `D3D12CreateDevice` falla («d3d12_get_adapter Invalid adapter …, hr 0x80004002»). Con el `dxgi`
+de Wine el dispositivo se crea, pero su swapchain exige alfa opaca, que Mesa no ofrece en el único visual de 32 bits de nuestro
+servidor X. Y mirando el ejecutable no se sabe qué juego es de DirectX 12, así que un `dxgi` por juego iría a mano. vkd3d-proton
+trabaja con el `dxgi` de DXVK, como en Proton. Lo medido, en
+[docs/evidencia/203-directx-12.txt](../../docs/evidencia/203-directx-12.txt).
+
+**Dónde sirve**: con Turnip (POCO F6, Adreno 735), Delores se juega a ~98 FPS. **Y desde la #227, por Vortek en el Pixel 9**
+(Mali-G715 r54), con los parches de abajo, también a ~98 FPS. **En el POCO X6 Pro (Mali-G615 r44p1), todavía no**: su driver no
+trae ninguna extensión del divisor ni los *push descriptors*; el plan, en
+[docs/roadmap/directx12-mediatek.md](../../docs/roadmap/directx12-mediatek.md) (#228), y los parches `0005` y `0006` son de él.
+
+## Los parches
+
+Para la Mali por Vortek (#227 y #228), que no tiene todo lo que exige vkd3d-proton 3.0.1. Cada uno solo actúa donde falta lo
+que exigía: con Turnip, nada cambia. Lo medido, en [docs/evidencia/227-vkd3d-proton-mali.txt](../../docs/evidencia/227-vkd3d-proton-mali.txt)
+y [docs/evidencia/228-mt22-bindless-r44p1.txt](../../docs/evidencia/228-mt22-bindless-r44p1.txt).
+
+| Parche | Qué hace | Por qué |
+| :--- | :--- | :--- |
+| `0001-pgs-khr-vertex-attribute-divisor` | Acepta `VK_KHR_vertex_attribute_divisor` si no hay la EXT | El driver de la Mali solo trae la KHR, y vkd3d-proton solo conoce la EXT. Las capacidades comparten estructura; las propiedades, no |
+| `0002-pgs-zero-vertex-attribute-divisor` | Un `InstanceDataStepRate` de 0 usa el divisor máximo del driver | La Mali no tiene `vertexAttributeInstanceRateZeroDivisor`. Con 4.294.967.295, todas las instancias leen el mismo elemento, como con el cero |
+| `0003-pgs-single-texel-alignment` | Sin la alineación de un texel, aviso en vez de fallar | La Mali pide 64 B en los búferes de texels de escritura; una vista en otro desplazamiento queda fuera de lo que admite |
+| `0004-pgs-robustness2` | Sin `robustBufferAccess2` ni `robustImageAccess2`, aviso en vez de fallar | La Mali trae `robustness2` sin ellas, como con el `0016` de DXVK (`D25`): un acceso fuera de rango puede no dar cero |
+| `0005-pgs-descriptor-count` | Con menos de un millón de descriptores anunciados por etapa, aviso en vez de fallar, y el millón de siempre | El r44p1 anuncia 500.000, pero crea, reserva y lee bien los conjuntos de un millón (`MT22` de la #228) |
+| `0006-pgs-no-vertex-attribute-divisor` | Sin ninguna extensión del divisor, divisor máximo 1 y aviso; cada pipeline con un paso distinto de 1 lo dice | El r44p1 no trae ni la EXT ni la KHR. Esos dibujos salen con divisor 1, mal; el resto funciona. Es la red hasta que Vortek emule el divisor (fase 3 del plan) |
+| `0007-pgs-host-heap-size` | Los montones de solo CPU, con disposiciones del tamaño de los de los shaders (el de D3D12) si el driver anuncia menos | vkd3d-proton saca el tamaño de sus disposiciones de los `maxDescriptorSetUpdateAfterBind*` —500.000 en el r44p1— y reserva el conjunto con la cuenta variable del montón —1.000.000—, mayor que el *binding*. El driver no lo comprueba: al llenarlo de nulos escribía fuera del conjunto, y el proceso caía con SIGBUS o SIGSEGV en `vkUpdateDescriptorSets` (#282). Los de los shaders ya van con el millón desde el `0005`. Con un driver que anuncia más (el de Qualcomm, 16.777.216; el r54p3 del Pixel 9, 8.388.608), nada cambia |
+| `0008-pgs-new-sequence-heap-dirty` | Al partir una lista de comandos en otro *command buffer* (`d3d12_command_list_begin_new_sequence`), marca el montón de *descriptor buffers* como sucio solo si se usan *descriptor buffers* | El estado de los montones de la lista es una **unión**: con conjuntos de descriptores, el byte de `buffers.heap_dirty` es el bajo de `sets.vk_sets[3]`. Al partir la lista —lo hace el camino de *suspend/resume* de los *tilers*, que toman los Mali—, ese `true` cambiaba el byte bajo del conjunto 3 (el de las SRV de un montón CBV_SRV_UAV, sin descriptores mutables) por un 1, y el siguiente dibujo ligaba basura: con Unity forzado a DirectX 12 en el r44p1, la app entera caía en `vkCmdBindDescriptorSets` a los pocos segundos (#303). Con *descriptor buffers*, que es lo único que lee ese campo, igual que antes; con conjuntos, `invalidate_all_state` ya marca todos para volver a ligarlos. Sigue igual en el `master` de vkd3d-proton (el campo se llama ahora `global_heap_dirty`) |
+
+Se escriben sobre el árbol de la etiqueta y se exportan con `git format-patch`, como los de DXVK.
+
+### El de dxil-spirv
+
+dxil-spirv (MIT) es un submódulo de vkd3d-proton (`subprojects/dxil-spirv`, en `62dbb07f` en la 3.0.1): traduce el DXIL y, desde
+la 3.0, también el DXBC, con dxbc-spirv delante. Sus parches van en [patches/dxil-spirv/](patches/dxil-spirv/), escritos sobre ese
+*commit*, y la receta los aplica dentro del submódulo.
+
+| Parche | Qué hace | Por qué |
+| :--- | :--- | :--- |
+| `0001-pgs-dxbc-no-nv-itof-workaround` | No enciende el arreglo para Nvidia de dxbc-spirv (`hasNvUnsignedItoFBug`) al traducir DXBC: un entero sin signo de 32 bits se convierte a float directamente | Con él, cada `utof` —y `resinfo` y `sampleinfo` en float— pasaba antes por un entero de 64 bits, y el SPIR-V declaraba `Int64`. Sin `shaderInt64`, como en el driver r38p1 de Mali, vkd3d-proton no creaba esas *pipelines*: Delores se paraba en su generador de *mipmaps* (#300). El valor es el mismo; el paso por 64 bits solo esquiva un fallo del driver de Nvidia anterior a la 580, y DXVK solo lo enciende ahí. Con `shaderInt64`, cambia la instrucción, no el resultado ([evidencia](../../docs/evidencia/300-vkd3d-sin-int64.md)) |
+
+## Su caché
+
+vkd3d-proton guarda su caché de pipelines en el directorio de trabajo si no se le dice otra cosa, es decir, en la carpeta del
+juego. La app le da una por juego, `files/cache/vkd3d/<id del juego>/`, con `VKD3D_SHADER_CACHE_PATH` (por `Z:`, porque la lee
+código de Windows); ahí deja `vkd3d-proton.<ejecutable>.cache`.
+
+## Licencias
+
+vkd3d-proton es **LGPL-2.1-or-later**: `COPYING` (el aviso) y `LICENSE` (el texto) van en el paquete, y en `licenses/` las de
+cada submódulo del árbol —dxil-spirv y dxbc-spirv (MIT), SPIRV-Cross y SPIRV-Tools (Apache-2.0), y las cabeceras de Khronos—,
+copiadas por la receta. Cuál de ellos entra en cada DLL no se ha mirado fichero a fichero (la receta de Mesa sí lo hace,
+`G12`). Al ser LGPL, al distribuir el APK hay que ofrecer su fuente: ver [docs/antes-de-publicar.md](../../docs/antes-de-publicar.md).

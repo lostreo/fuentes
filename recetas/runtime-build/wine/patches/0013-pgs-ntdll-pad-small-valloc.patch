@@ -1,0 +1,84 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] ntdll: optionally commit the whole 64k block of a small allocation
+
+A VirtualAlloc(NULL, 0x1000, MEM_COMMIT|MEM_RESERVE) takes a 64k block and leaves all but the first page
+inaccessible, as on Windows. Yakuza 4 Remastered reads at least 31 bytes from the start of an achievement string
+that measures 20 with its terminator; the Steam client running in the game process puts those strings in 32-byte
+slots of such a page, and when the last one lands in the last slot, the read goes into the next, inaccessible
+page: "Unhandled page fault on read access to 0000000081E71000 at address 0000000140EFAB10", six times out of six
+when launched by the app or by Steam (#231). Launched from a batch file the layout is different and it plays.
+
+With PGS_VALLOC_PAD set, a reserve-and-commit without an address and smaller than the allocation granularity gets
+its whole block committed, zero-filled: the over-read finds zeros. "1" does it for every process; otherwise the
+variable is a comma-separated list of executable names, case-insensitive, and only those processes do it. Without
+the variable nothing changes. Untouched pages cost no memory; the view, and what VirtualQuery reports, is the
+whole block. More permissive than Windows, so it is opt-in: the app sets it per game.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5086,6 +5086,51 @@
+ }
+ 
+ 
++/* [pgs] Whether small allocations of this process get their whole 64k block committed (#231): PGS_VALLOC_PAD is "1"
++ * for every process, or a comma-separated list of executable names (case-insensitive) for those only. Decided once,
++ * when the process parameters exist. */
++static int valloc_pad = -1;
++
++static char pgs_lower( char c )
++{
++    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
++}
++
++static BOOL pad_small_allocations(void)
++{
++    const char *env, *p;
++    const WCHAR *name, *w;
++    char exe[MAX_PATH];
++    size_t len, exe_len = 0, i;
++
++    if (valloc_pad >= 0) return valloc_pad;
++    if (!(env = getenv( "PGS_VALLOC_PAD" )) || !*env) return (valloc_pad = 0);
++    if (!strcmp( env, "1" )) return (valloc_pad = 1);
++    if (!peb || !peb->ProcessParameters || !peb->ProcessParameters->ImagePathName.Buffer) return FALSE;  /* not yet */
++
++    name = peb->ProcessParameters->ImagePathName.Buffer;
++    len = peb->ProcessParameters->ImagePathName.Length / sizeof(WCHAR);
++    for (w = name + len; w > name && w[-1] != '\\' && w[-1] != '/'; w--) ;
++    while (w < name + len && exe_len < sizeof(exe) - 1)
++    {
++        exe[exe_len++] = (*w < 0x80) ? pgs_lower( (char)*w ) : '?';
++        w++;
++    }
++    exe[exe_len] = 0;
++
++    valloc_pad = 0;
++    for (p = env; *p; p += len + (p[len] == ','))
++    {
++        len = strcspn( p, "," );
++        if (len != exe_len) continue;
++        for (i = 0; i < len && pgs_lower( p[i] ) == exe[i]; i++) ;
++        if (i == len) valloc_pad = 1;
++    }
++    if (valloc_pad) MESSAGE( "wine: [pgs] %s: small allocations get their whole 64k block (PGS_VALLOC_PAD)\n", exe );
++    return valloc_pad;
++}
++
++
+ /***********************************************************************
+  *             allocate_virtual_memory
+  *
+@@ -5129,6 +5174,13 @@
+     {
+         base = NULL;
+         size = ROUND_SIZE( 0, size, page_mask );
++        /* [pgs] Commit the whole 64k block of a small reserve-and-commit, zero-filled, instead of leaving the rest
++         * inaccessible as Windows does: Yakuza 4 reads past the end of an achievement string that the Steam client
++         * puts in the last slot of such a 4k page, and crashed on the next page (#231). Opt-in, per process. */
++        if ((type & (MEM_RESERVE | MEM_COMMIT)) == (MEM_RESERVE | MEM_COMMIT) &&
++            !(type & (MEM_RESERVE_PLACEHOLDER | MEM_WRITE_WATCH)) && !align &&
++            size && size <= granularity_mask && pad_small_allocations())
++            size = granularity_mask + 1;
+     }
+ 
+     /* Compute the alloc type flags */

@@ -1,0 +1,41 @@
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1783,6 +1783,28 @@
+     return extents->width == rect->right - rect->left && extents->height == rect->bottom - rect->top;
+ }
+ 
++/* Play GameSpace (#76): whether the host surface can stretch a swapchain of a different size
++ * to the window. VkSwapchainPresentScalingCreateInfoEXT is only valid for a scaling behaviour the
++ * surface reports in VkSurfacePresentScalingCapabilitiesEXT. Mesa's X11 WSI reports none, and
++ * creating the swapchain with it anyway crashes Turnip on Android when a game runs in an emulated
++ * display mode (Tomb Raider: Anniversary at 640x480 on a 1280x720 screen). */
++static BOOL surface_supports_stretch( struct vulkan_physical_device *physical_device, struct surface *surface,
++                                      VkPresentModeKHR present_mode )
++{
++    struct vulkan_instance *instance = physical_device->instance;
++    VkSurfacePresentScalingCapabilitiesEXT scaling = {.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT};
++    VkSurfacePresentModeEXT mode = {.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT, .presentMode = present_mode};
++    VkPhysicalDeviceSurfaceInfo2KHR info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .pNext = &mode};
++    VkSurfaceCapabilities2KHR capabilities = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &scaling};
++
++    if (!instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR) return FALSE;
++    info.surface = surface->obj.host.surface;
++    if (instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR( physical_device->host.physical_device, &info, &capabilities ))
++        return FALSE;
++    TRACE( "surface %p supported present scaling %#x\n", surface, scaling.supportedPresentScaling );
++    return !!(scaling.supportedPresentScaling & VK_PRESENT_SCALING_STRETCH_BIT_EXT);
++}
++
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
+ {
+@@ -1821,7 +1843,8 @@
+     if (get_surface_rect( surface->hwnd, &client_rect, NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI ) ) &&
+         !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
+         instance->extensions.has_VK_EXT_surface_maintenance1 &&
+-        physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
++        physical_device->extensions.has_VK_KHR_swapchain_maintenance1 &&
++        surface_supports_stretch( physical_device, surface, create_info->presentMode ))
+     {
+         scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
+         create_info_host.pNext = &scaling;

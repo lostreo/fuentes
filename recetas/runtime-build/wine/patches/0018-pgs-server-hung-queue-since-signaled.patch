@@ -1,0 +1,56 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] server: a queue is hung after 5 s signaled, not 5 s after its thread last touched it
+
+A low-level hook is not called if the hook thread's queue is hung: signaled, and not accessed for more than 5 s.
+A thread that waits for input with nothing to do (DirectInput's worker, in MsgWaitForMultipleObjectsEx) does not
+touch its queue, so after 5 s without input the first message of an input signals the queue and the second one of
+the same input finds it "hung": a button press that also moves the cursor (MOUSEEVENTF_MOVE | LEFTDOWN) reached
+the hook as WM_MOUSEMOVE only, and a game with the mouse acquired exclusively lost the click (Fallout 2, #360:
+4 of 6 presses after 5.2-5.9 s without input, all with less than 5 s).
+
+Count the 5 s from the later of the last access and the moment the queue became signaled, as Windows does for a
+thread that does not retrieve its pending messages.
+
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -139,6 +139,7 @@
+     struct hook_table     *hooks;           /* hook table */
+     int                    keystate_lock;   /* owns an input keystate lock */
+     queue_shm_t           *shared;          /* queue in session shared memory */
++    timeout_t              signal_time;     /* [pgs] when the queue last became signaled */
+ };
+ 
+ struct hotkey
+@@ -326,6 +327,7 @@
+         for (i = 0; i < NB_MSG_KINDS; i++) list_init( &queue->msg_list[i] );
+ 
+         if (!(queue->sync = create_internal_sync( 1, 0 ))) goto error;
++        queue->signal_time = monotonic_time;
+         if (!(queue->shared = alloc_shared_object( sizeof(*queue->shared) )))
+         {
+             release_object( queue );
+@@ -733,6 +735,10 @@
+     queue_shm_t *queue_shm = queue->shared;
+     unsigned int internal = bits & QS_INTERNAL;
+     bits &= ~QS_INTERNAL;
++
++    /* [pgs] when the queue becomes signaled: is_queue_hung counts from here, not from the last time an idle thread
++     * waiting for input touched it */
++    if (!get_queue_status( queue )) queue->signal_time = monotonic_time;
+ 
+     /* lock the key state on key press, including from hardware messages */
+     if (bits & (QS_KEY | QS_MOUSEBUTTON))
+@@ -1284,7 +1290,12 @@
+ static int is_queue_hung( struct msg_queue *queue )
+ {
+     /* queue is hung if it's signaled and thread didn't access it for more than 5 seconds */
+-    return get_queue_status( queue ) && monotonic_time - queue->shared->access_time > 5 * TICKS_PER_SEC;
++    /* [pgs] ... while signaled: a thread that was waiting for input with nothing to do is not hung because of the
++     * message that just woke it. Without this, a low-level hook thread idle for 5 s missed the second message of the
++     * same input (WM_MOUSEMOVE, then WM_LBUTTONDOWN): DirectInput lost the click. */
++    timeout_t since = queue->shared->access_time;
++    if (queue->signal_time > since) since = queue->signal_time;
++    return get_queue_status( queue ) && monotonic_time - since > 5 * TICKS_PER_SEC;
+ }
+ 
+ static struct object *msg_queue_get_sync( struct object *obj )

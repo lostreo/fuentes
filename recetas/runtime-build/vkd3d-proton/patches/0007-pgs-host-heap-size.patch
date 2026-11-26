@@ -1,0 +1,47 @@
+From 1bfa5511b77b91a38276f1d654602a8265b7429c Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Fri, 16 Oct 2026 20:46:05 +0000
+Subject: [PATCH] [vkd3d-proton] Lostreo: CPU-only heaps with the D3D12 heap
+ size
+
+Mali drivers (Mali-G615 r44p1 of MediaTek, POCO X6 Pro) announce 500000
+update-after-bind descriptors per set. The layouts of CPU-only descriptor
+heaps took their size from those limits, and a non-shader-visible
+CBV_SRV_UAV heap of a million descriptors was allocated with a variable
+descriptor count of a million on a 500000 binding. The driver does not
+check it: filling the heap with null descriptors wrote past the set, and
+the process died with SIGBUS or SIGSEGV inside vkUpdateDescriptorSets
+(test_uav_clear_exhaustive_descriptors).
+
+Those drivers create, allocate and fill sets of a million descriptors
+fine, as shader-visible heaps already do since the previous patch. Use
+the D3D12 heap size for CPU-only heaps too when the announced limits are
+lower. Devices that announce more are unchanged.
+
+Lostreo task #282.
+---
+ libs/vkd3d/state.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index d5c43cf..0823fe2 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -6704,7 +6704,13 @@ static uint32_t d3d12_max_host_descriptor_count_from_heap_type(struct d3d12_devi
+             uint32_t srv_count = limits->maxDescriptorSetUpdateAfterBindSampledImages;
+             uint32_t uav_count = min(limits->maxDescriptorSetUpdateAfterBindStorageBuffers,
+                     limits->maxDescriptorSetUpdateAfterBindStorageImages);
+-            return min(cbv_count, min(srv_count, uav_count));
++            /* Lostreo: some drivers (Mali r44p1 of MediaTek) announce fewer update-after-bind descriptors per set
++             * than the D3D12 heap size. A CPU-only heap of that size was then allocated with a variable descriptor
++             * count above its layout's binding, and the driver wrote past the set when the heap was filled. Those
++             * drivers create, allocate and fill sets of the D3D12 heap size fine, which is what shader-visible
++             * heaps already use; do the same for CPU-only heaps. */
++            return max(min(cbv_count, min(srv_count, uav_count)),
++                    d3d12_max_descriptor_count_from_heap_type(device, heap_type));
+         }
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+-- 
+2.43.0
+

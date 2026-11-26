@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Sat, 24 Oct 2026 12:30:00 +0000
+Subject: [PATCH] [vkd3d-proton] Lostreo: do not mark the descriptor buffer heap
+ dirty when splitting a command list that uses descriptor sets
+
+union vkd3d_descriptor_heap_state holds either the descriptor buffer state
+or the bound descriptor sets. d3d12_command_list_begin_new_sequence() set
+buffers.heap_dirty unconditionally, and with descriptor sets that byte is
+the low byte of sets.vk_sets[3]. After the split, the next draw rebinds
+every bindless set, and the fourth one (the SRV set of a CBV_SRV_UAV heap
+when there are no mutable descriptors) was a handle with its low byte
+replaced by 1: garbage for the driver.
+
+The split happens on the tiler suspend/resume path, which is taken on Mali
+drivers. On the Mali-G615 r44p1 of MediaTek (no descriptor buffers, no
+mutable descriptors), Unity games forced to Direct3D 12 crashed in
+vkCmdBindDescriptorSets a few seconds in. Only touch heap_dirty when
+descriptor buffers are in use, which is the only case that reads it; with
+descriptor sets, invalidate_all_state() already marks every set dirty.
+
+Lostreo task #303.
+---
+ libs/vkd3d/command.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2513,7 +2513,11 @@ static void d3d12_command_list_begin_new_sequence(struct d3d12_command_list *list, bool fallback)
+ 
+     d3d12_command_list_invalidate_all_state(list);
+     /* Extra special consideration since we're starting a fresh command buffer. */
+-    list->descriptor_heap.buffers.heap_dirty = true;
++    /* Lostreo: only with descriptor buffers. descriptor_heap is a union, and with descriptor sets
++     * buffers.heap_dirty is the low byte of sets.vk_sets[3]: writing it replaced the low byte of that handle
++     * with 1, and the next draw bound garbage as the fourth bindless set. */
++    if (d3d12_device_uses_descriptor_buffers(list->device))
++        list->descriptor_heap.buffers.heap_dirty = true;
+     d3d12_command_list_debug_mark_label(list, "Split", 0.0f, 0.0f, 0.0f, 1.0f);
+ }
+ 
+-- 
+2.43.0
+

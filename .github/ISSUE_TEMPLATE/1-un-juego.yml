@@ -1,0 +1,119 @@
+# Formulario de incidencias de lostreo/fuentes: un juego que falla (fila 20 de docs/roadmap/beta.md, decisión 4). Lo publica
+# tools/licencias/publicar_fuentes.sh con el resto de tools/licencias/repo-fuentes/, y lo comprueba plantillas_incidencias.py.
+# Los nombres de pantallas y botones, los de la app en inglés y en español (res/values*/): si cambian allí, cambian aquí.
+name: "A game doesn't work · Un juego no funciona"
+description: "It doesn't start, closes, looks wrong or runs badly. · No arranca, se cierra, se ve mal o va mal."
+title: "[Game] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Don't paste logs, and don't post anything that shows your account names, your email, your folders or your phone's name, not even in a screenshot. You don't need to: the code of the report you send from the app is enough. A session report carries your phone, the app version, how the game was launched and its log, with your accounts and folders already hidden, and you see all of it before tapping Send. With its code we find it; nobody else can open it with the code. Reports are deleted after 90 days.
+
+        **Esta página es pública.** No pegues logs, ni nada en lo que salgan tus cuentas, tu correo, tus carpetas o el nombre de tu móvil, tampoco en una captura. No hace falta: basta con el código del informe que envías desde la app. Un informe de la partida lleva tu móvil, la versión de la app, cómo se lanzó el juego y su log, con tus cuentas y tus carpetas ya tapadas, y lo ves entero antes de pulsar «Enviar». Con su código lo encontramos nosotros; nadie más puede abrirlo con el código. Los informes se borran a los 90 días.
+  - type: markdown
+    attributes:
+      value: |
+        **Where to find each thing in the app**
+        - Phone, GPU and driver: Profile › Hardware diagnostics (also in Settings).
+        - App version: Settings › About Lostreo › Version.
+        - Report code: when the session ends, tap Send a session report and then Send. The app shows "Report" and the code, with Copy the code. **Copy it before closing that window: the app doesn't keep it.** The same button is on the message of a game that doesn't start, and on the game's page (Send a report of the last session). Sending a report needs Android Verified turned on.
+
+        **Dónde ves cada cosa en la app**
+        - El móvil, la GPU y el driver: Perfil › Diagnóstico de hardware (también en Configuración).
+        - La versión de la app: Configuración › Acerca de Lostreo › Versión.
+        - El código del informe: al acabar la partida, pulsa «Enviar un informe de la partida» y después «Enviar». La app enseña «Informe» y el código, con «Copiar el código». **Cópialo antes de cerrar esa ventana: la app no lo guarda.** El mismo botón está en el aviso de un juego que no arranca, y en la ficha del juego («Enviar un informe de la última partida»). Para enviar un informe hace falta tener activado Android Verified.
+  - type: input
+    id: modelo
+    attributes:
+      label: "Phone model · Modelo del móvil"
+      description: "MODEL, in Hardware diagnostics. · MODELO, en Diagnóstico de hardware."
+      placeholder: "Pixel 9"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: "GPU"
+      description: "On the same screen. If it says No data, play a session first. · En la misma pantalla. Si dice «Sin datos», juega antes una partida."
+      placeholder: "Mali-G715"
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: "Vulkan driver · Driver Vulkan"
+      description: "VULKAN DRIVER, on the same screen. · DRIVER VULKAN, en la misma pantalla."
+    validations:
+      required: false
+  - type: input
+    id: android
+    attributes:
+      label: "Android version · Versión de Android"
+      description: "OPERATING SYSTEM, on the same screen. · SISTEMA OPERATIVO, en la misma pantalla."
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: "Lostreo version · Versión de Lostreo"
+      description: "Settings › About Lostreo › Version. · Configuración › Acerca de Lostreo › Versión."
+      placeholder: "v0.1.0-beta.1"
+    validations:
+      required: true
+  - type: input
+    id: juego
+    attributes:
+      label: "Game · Juego"
+      description: "Its name, as in your Library. · Su nombre, como en tu Biblioteca."
+    validations:
+      required: true
+  - type: dropdown
+    id: tienda
+    attributes:
+      label: "Store · Tienda"
+      options:
+        - "GOG"
+        - "Epic Games Store"
+        - "Steam"
+        - "Added by hand (Add game) · Añadido a mano («Añadir juego»)"
+    validations:
+      required: true
+  - type: dropdown
+    id: que_falla
+    attributes:
+      label: "What goes wrong · Qué falla"
+      options:
+        - "It doesn't start · No arranca"
+        - "It starts, but the screen stays black · Arranca, pero la pantalla se queda en negro"
+        - "It looks wrong · Se ve mal"
+        - "The game or the app closes · Se cierra el juego o la app"
+        - "It runs slowly or stutters · Va lento o a tirones"
+        - "Touch, controller or keyboard · El dedo, el mando o el teclado"
+        - "Sound · El sonido"
+        - "Downloading or installing it · Descargarlo o instalarlo"
+        - "Something else · Otra cosa"
+    validations:
+      required: true
+  - type: textarea
+    id: que_paso
+    attributes:
+      label: "What happened · Qué pasó"
+      description: "What you did, what you expected and what you saw. If you changed How to launch (a profile or Advanced), say what. · Qué hiciste, qué esperabas y qué viste. Si cambiaste «Cómo arrancar» (un perfil o «Avanzado»), di qué."
+    validations:
+      required: true
+  - type: input
+    id: informe
+    attributes:
+      label: "Report code · Código del informe"
+      description: "The code the app shows after you send the report: 32 letters and numbers. Leave it empty if you couldn't send one. · El código que enseña la app al enviar el informe: 32 letras y números. Déjalo vacío si no pudiste enviarlo."
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacidad
+    attributes:
+      label: "Privacy · Privacidad"
+      options:
+        - label: "I haven't pasted logs, account names, emails or anything that identifies me. · No he pegado logs, cuentas, correos ni nada que me identifique."
+          required: true

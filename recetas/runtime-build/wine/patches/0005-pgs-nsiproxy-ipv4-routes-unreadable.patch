@@ -1,0 +1,27 @@
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1543,7 +1543,15 @@
+         }
+         freeifaddrs( addrs );
+ 
+-        if (!(fp = fopen( "/proc/net/route", "r" ))) return STATUS_NOT_SUPPORTED;
++        /* Play GameSpace (#131): Android does not let an app read /proc/net/route (EACCES). Returning
++         * STATUS_NOT_SUPPORTED here made GetAdaptersAddresses() fail with ERROR_NOT_SUPPORTED whenever it
++         * asked for prefixes or gateways, and the JDK then could not seed SecureRandom. Keep the loopback
++         * routes and go on without the rest, as ipv6_forward_enumerate_all() does with ipv6_route. */
++        if (!(fp = fopen( "/proc/net/route", "r" )))
++        {
++            WARN( "cannot read /proc/net/route, only the loopback routes\n" );
++            goto no_proc_route;
++        }
+ 
+         /* skip header line */
+         fgets( buf, sizeof(buf), fp );
+@@ -1577,6 +1585,7 @@
+             num++;
+         }
+         fclose( fp );
++    no_proc_route: ;
+     }
+ #elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
+     {

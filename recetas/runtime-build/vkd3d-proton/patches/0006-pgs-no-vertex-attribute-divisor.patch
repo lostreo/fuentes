@@ -1,0 +1,61 @@
+From 25ad1a7eadc458bdd3bd0a59669f796f9611549e Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Mon, 12 Oct 2026 13:55:02 +0200
+Subject: [PATCH 6/6] [vkd3d-proton] Lostreo: create the device without a vertex attribute
+ divisor
+
+Mali drivers (Mali-G615 r44p1 of MediaTek, POCO X6 Pro) have neither
+VK_EXT_vertex_attribute_divisor nor the KHR one, and vkd3d-proton refused
+the device.
+
+vkd3d-proton already draws an instance step rate it cannot express with
+divisor 1 and says so (the FIXME in the pipeline). Without any divisor
+extension, use a maximum divisor of 1 and warn: a step rate other than 1,
+also 0, draws with divisor 1 and the pipeline says so. Those draws are
+wrong; everything else works. Devices with a divisor extension, or one
+emulated by Vortek, are unchanged.
+
+Lostreo task #228 (MT21).
+---
+ libs/vkd3d/device.c | 6 ++++--
+ libs/vkd3d/state.c  | 4 ++++
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 2f65b01..b978597 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3179,10 +3179,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+     if (!physical_device_info->depth_clip_features.depthClipEnable)
+         vulkan_info->EXT_depth_clip_enable = false;
+ 
++    /* Without any divisor extension, every instance step rate other than 1 draws with divisor 1, and the
++     * pipeline says so: wrong for those, but the device works for everything else. */
+     if (!physical_device_info->vertex_divisor_features.vertexAttributeInstanceRateDivisor)
+     {
+-        ERR("Lacking support for VK_EXT_vertex_attribute_divisor.\n");
+-        return E_INVALIDARG;
++        WARN("Lacking support for VK_EXT_vertex_attribute_divisor, instance step rates other than 1 will use 1.\n");
++        vulkan_info->max_vertex_attrib_divisor = 1;
+     }
+ 
+     /* Without zero divisors, a step rate of 0 uses the largest divisor instead: the same element for any
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index ef55421..d5c43cf 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -5441,7 +5441,11 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
+                 input_rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+                 instance_divisor = e->InstanceDataStepRate;
+                 if (!instance_divisor && !vk_info->vertex_attrib_zero_divisor)
++                {
+                     instance_divisor = vk_info->max_vertex_attrib_divisor;
++                    if (instance_divisor == 1)
++                        FIXME("Instance divisor 0 not supported by Vulkan implementation, using 1.\n");
++                }
+                 if (instance_divisor > vk_info->max_vertex_attrib_divisor)
+                 {
+                     FIXME("Instance divisor %u not supported by Vulkan implementation.\n", instance_divisor);
+-- 
+2.52.0.windows.1
+

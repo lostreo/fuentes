@@ -1,0 +1,46 @@
+From 94beaffc5140134e9ff09710e2541d901236c9d4 Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Thu, 22 Oct 2026 16:32:02 +0200
+Subject: [PATCH] [dxil-spirv] Lostreo: no Nvidia unsigned int-to-float
+ workaround for DXBC
+
+parseDXBCBinary enabled dxbc-spirv's hasNvUnsignedItoFBug for every GPU.
+With it, each unsigned 32-bit int-to-float conversion goes through a
+64-bit integer (OpUConvert to ulong, then OpConvertUToF), so the SPIR-V
+declares the Int64 capability. vkd3d-proton refuses any pipeline whose
+SPIR-V declares Int64 when the device lacks shaderInt64, as Mali drivers
+of the r38p1 branch do (Exynos 1330/1380, Dimensity 7200/9200): every
+DXBC shader with a utof, or a resinfo or sampleinfo returning float,
+failed to create its pipeline. Delores stopped at startup in its mipmap
+generator, a compute shader doing dispatchThreadID.xy + 0.5.
+
+The conversion gives the same float either way; the 64-bit step only
+avoids an Nvidia driver bug before 580, and DXVK only enables it there.
+The DXIL path already converts directly. Lostreo runs on Android GPUs:
+convert directly.
+
+Lostreo task #300.
+---
+ bc/module_dxbc_ir.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/bc/module_dxbc_ir.cpp b/bc/module_dxbc_ir.cpp
+index ab804cd..084c33c 100644
+--- a/bc/module_dxbc_ir.cpp
++++ b/bc/module_dxbc_ir.cpp
+@@ -3999,7 +3999,11 @@ Module *parseDXBCBinary(LLVMContext &context, const void* data, size_t size)
+ 	options.arithmeticOptions.lowerF32toF16 = true;
+ 	options.arithmeticOptions.lowerConvertFtoI = false;
+ 	options.arithmeticOptions.lowerGsVertexCountIn = true;
+-	options.arithmeticOptions.hasNvUnsignedItoFBug = true;
++	/* Lostreo: the Nvidia workaround converts every unsigned 32-bit integer to float through a 64-bit one, which
++	 * needs shaderInt64. Mali drivers of the r38p1 branch do not have it, and vkd3d-proton then refuses every DXBC
++	 * shader with a utof, or a resinfo or sampleinfo returning float. DXVK only enables it on the Nvidia proprietary
++	 * driver older than 580; Lostreo runs on Android GPUs, so convert directly, as the DXIL path already does. */
++	options.arithmeticOptions.hasNvUnsignedItoFBug = false;
+ 
+ 	options.min16Options.enableFloat16 = true;
+ 	options.min16Options.enableInt16 = true;
+-- 
+2.52.0.windows.1
+

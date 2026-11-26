@@ -1,0 +1,44 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] cfgmgr32: accept CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE registrations
+
+CM_Register_Notification with a device instance filter returned CR_CALL_NOT_IMPLEMENTED without a handle. The Windows
+Steam client (steamclient64.dll) registers one for all device instances when it starts, next to one for display adapter
+interfaces, does not check the result, and unregisters both when it shuts down. With no handle written, it passed whatever
+its variable held to CM_Unregister_Notification, which handed the HDEVNOTIFY read from there to
+I_ScUnregisterDeviceNotification, and list_remove() wrote through two pointers that were ASCII text: an access violation
+in sechost.dll every time Steam exits, and in any game whose steam_api64 loads that steamclient64 (KARDS) (#242, #222).
+
+The registration is now accepted with a context of its own and no sechost registration, so it can be unregistered, and
+no event is delivered: sechost has no device instance events to send. Other filters are unchanged.
+
+--- a/dlls/cfgmgr32/main.c
++++ b/dlls/cfgmgr32/main.c
+@@ -199,8 +199,16 @@
+         notify_filter.handle.dbch_handle = filter->u.DeviceHandle.hTarget;
+         break;
+     case CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE:
+-        FIXME( "CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE is not supported!\n" );
+-        return CR_CALL_NOT_IMPLEMENTED;
++        /* [pgs] Accepted, as Windows does, with a handle that can be unregistered; but no event is ever sent, the device
++         * notifications from sechost have no device instance events. The Steam client registers one for all instances,
++         * does not check the result and unregisters the handle at exit: with an error and no handle, it passed whatever
++         * was in its variable, and sechost removed that from its list. */
++        FIXME( "CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE: no events will be sent\n" );
++        if (!(ctx = calloc( 1, sizeof(*ctx) ))) return CR_OUT_OF_MEMORY;
++        ctx->user_data = user_data;
++        ctx->callback = callback;
++        *notify_handle = ctx;
++        return CR_SUCCESS;
+     default:
+         return CR_INVALID_DATA;
+     }
+@@ -248,7 +256,8 @@
+ 
+     if (!notify) return CR_INVALID_DATA;
+ 
+-    I_ScUnregisterDeviceNotification( ctx->notify );
++    /* [pgs] A device instance filter has no sechost registration. */
++    if (ctx->notify) I_ScUnregisterDeviceNotification( ctx->notify );
+     free( ctx );
+ 
+     return CR_SUCCESS;

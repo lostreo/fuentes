@@ -1,0 +1,10 @@
+# Lo que enseña GitHub al abrir una incidencia en lostreo/fuentes (fila 20 de docs/roadmap/beta.md): solo los dos formularios, para que
+# nadie empiece una sin leer el aviso de privacidad, y la política para borrar los datos sin publicar nada aquí.
+blank_issues_enabled: false
+contact_links:
+  - name: "Privacy and deleting your data"
+    url: "https://lostreo.com/privacy#derechos"
+    about: "How to delete what the app sent, without posting anything here."
+  - name: "Privacidad y borrar tus datos"
+    url: "https://lostreo.com/privacidad#derechos"
+    about: "Cómo borrar lo que envió la app, sin publicar nada aquí."

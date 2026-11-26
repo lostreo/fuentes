@@ -1,0 +1,49 @@
+From 5f1777a42279e9c141b300b02c800a5bc3ee727c Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Mon, 12 Oct 2026 13:54:48 +0200
+Subject: [PATCH 5/6] [vkd3d-proton] Lostreo: warn instead of failing below a million
+ descriptors
+
+Mali drivers (Mali-G615 r44p1 of MediaTek, POCO X6 Pro) announce 500000
+update-after-bind sampled images, storage images and storage buffers per
+stage, and vkd3d-proton refused the device ("Insufficient descriptor
+indexing support"). Measured outside vkd3d-proton, the same driver creates,
+allocates and reads the six bindless sets this path uses with 1000000
+descriptors each, as vkd3d-proton lays them out.
+
+Warn with the announced limits instead of failing, and keep the D3D12 heap
+size. Devices that announce a million or more are unchanged.
+
+Lostreo task #228 (MT06, measured in MT22).
+---
+ libs/vkd3d/state.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index b1a7fd3..ef55421 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -7468,12 +7468,18 @@ HRESULT vkd3d_bindless_state_init(struct vkd3d_bindless_state *bindless_state,
+     if (!d3d12_device_uses_descriptor_buffers(device))
+     {
+         /* UBO is optional. We can fall back to SSBO if required. */
++        /* Some drivers (Mali r44p1 of MediaTek) announce fewer descriptors than this, but create, allocate
++         * and read sets of VKD3D_MIN_VIEW_DESCRIPTOR_COUNT fine. Warn and keep the D3D12 heap size. */
+         if (device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindSampledImages < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT ||
+                 device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindStorageImages < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT ||
+                 device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindStorageBuffers < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT)
+         {
+-            ERR("Insufficient descriptor indexing support.\n");
+-            goto fail;
++            WARN("Device announces fewer than %u update-after-bind descriptors per stage (sampled images %u, "
++                    "storage images %u, storage buffers %u), using %u anyway.\n", VKD3D_MIN_VIEW_DESCRIPTOR_COUNT,
++                    device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindSampledImages,
++                    device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindStorageImages,
++                    device_info->vulkan_1_2_properties.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
++                    VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
+         }
+     }
+ 
+-- 
+2.52.0.windows.1
+

@@ -1,0 +1,62 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] server, ntdll: put the session directory under $TMPDIR
+
+The session directory of the wineserver is /tmp/.wine-<uid>, hardcoded in two places. Android has no /tmp,
+and until now the recipe replaced it with a sed by a path inside the app's data, which carries the package
+name: a runtime built for one package could not run in another (#72, T10: the release variant died with
+"wineserver: mkdir /data/data/<debug package>/files/tmp/.wine-<uid>"). Both sides now take $TMPDIR when it
+is an absolute path, which the app sets to files/tmp for every Wine process, and /tmp otherwise.
+
+--- a/server/request.c
++++ b/server/request.c
+@@ -593,6 +593,14 @@
+     if (st->st_mode & 077) fatal_error( "%s must not be accessible by other users\n", name );
+ }
+ 
++/* [pgs] Android has no /tmp. The session directory goes under $TMPDIR when it is an absolute path, which the
++ * app sets to a directory of its own; otherwise /tmp, as upstream. The same rule in ntdll and in the server. */
++static const char *server_tmp_dir(void)
++{
++    const char *tmp = getenv( "TMPDIR" );
++    return (tmp && tmp[0] == '/') ? tmp : "/tmp";
++}
++
+ /* create the server directory and chdir to it */
+ static char *create_server_dir( int force )
+ {
+@@ -644,7 +652,7 @@
+     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
+         fatal_error( "out of memory\n" );
+ #else
+-    if (asprintf( &base_dir, "/tmp/.wine-%u", getuid() ) == -1)
++    if (asprintf( &base_dir, "%s/.wine-%u", server_tmp_dir(), getuid() ) == -1)
+         fatal_error( "out of memory\n" );
+ #endif
+     create_dir( base_dir, &st2 );
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1298,6 +1298,14 @@
+ }
+ 
+ 
++/* [pgs] Android has no /tmp. The session directory goes under $TMPDIR when it is an absolute path, which the
++ * app sets to a directory of its own; otherwise /tmp, as upstream. The same rule in ntdll and in the server. */
++static const char *server_tmp_dir(void)
++{
++    const char *tmp = getenv( "TMPDIR" );
++    return (tmp && tmp[0] == '/') ? tmp : "/tmp";
++}
++
+ /***********************************************************************
+  *           init_server_dir
+  */
+@@ -1308,7 +1316,8 @@
+ #ifdef __ANDROID__  /* there's no /tmp dir on Android */
+     asprintf( &dir, "%s/.wineserver/server-%llx-%llx", config_dir, (unsigned long long)dev, (unsigned long long)ino );
+ #else
+-    asprintf( &dir, "/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
++    asprintf( &dir, "%s/.wine-%u/server-%llx-%llx", server_tmp_dir(), getuid(),
++              (unsigned long long)dev, (unsigned long long)ino );
+ #endif
+     return dir;
+ }

@@ -1,0 +1,78 @@
+From: Play GameSpace
+Subject: [PATCH] ntdll: keep PE images and modified file pages out of file-backed executable memory
+
+Android (targetSdk 29 or later): SELinux denies execmod, making a modified private file mapping
+executable. Images are read into anonymous memory, as for removable media, and when making other
+file-backed pages executable fails with EACCES they are moved to anonymous memory first. Without
+this, DOOM I's relocated GameAssembly.dll had no executable code section ("failed to set 60000020
+protection ... noexec filesystem?" and a page fault on execute access), and a 32-bit process
+without DEP aborted inside Box64 with "free(): invalid pointer" (#72, T09).
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1920,6 +1920,40 @@
+ 
+ 
+ /***********************************************************************
++ *           mprotect_exec_anonymous
++ *
++ * [pgs] Android: an app that targets API 29 or later may not make a modified private file mapping
++ * executable (SELinux "execmod"). Images are read into anonymous memory (map_image_into_view), so
++ * this is for other file mappings: the pages are moved to anonymous memory at the same address,
++ * keeping their contents, and the protection is set again.
++ */
++static int mprotect_exec_anonymous( void *base, size_t size, int unix_prot )
++{
++    void *copy;
++    int err = errno;
++
++    /* the pages may be PROT_NONE or write-only: make them readable to copy them */
++    if (mprotect( base, size, PROT_READ )) goto fail;
++    copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
++    if (copy == MAP_FAILED) goto fail;
++    memcpy( copy, base, size );
++    if (mmap( base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) != base)
++    {
++        munmap( copy, size );
++        goto fail;
++    }
++    memcpy( base, copy, size );
++    munmap( copy, size );
++    if (mprotect( base, size, unix_prot )) return -1;
++    WARN( "%p-%p moved to anonymous memory to make it executable\n", base, (char *)base + size - 1 );
++    return 0;
++fail:
++    errno = err;
++    return -1;
++}
++
++
++/***********************************************************************
+  *           mprotect_exec
+  *
+  * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
+@@ -1934,7 +1968,9 @@
+         if (!(unix_prot & PROT_WRITE)) return -1;
+     }
+ 
+-    return mprotect( base, size, unix_prot );
++    if (!mprotect( base, size, unix_prot )) return 0;
++    if (errno == EACCES && (unix_prot & PROT_EXEC)) return mprotect_exec_anonymous( base, size, unix_prot );
++    return -1;
+ }
+ 
+ 
+@@ -3036,6 +3072,13 @@
+     INT_PTR delta;
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
++    /* [pgs] Android: an app that targets API 29 or later may not make a modified private file mapping
++     * executable (SELinux "execmod"). Relocations, import tables and the force_exec_prot of a process
++     * without DEP write to image pages or ask for PROT_EXEC on written ones, and Box64 can abort when
++     * that fails in a 32-bit process. Read the image into anonymous memory instead, as for removable
++     * media: most builtin images are read that way already, as their sections are not page-aligned
++     * in the file, and a whole game measured the same memory either way. */
++    removable = TRUE;
+ 
+     /* map the header */
+ 

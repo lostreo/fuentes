@@ -1,0 +1,66 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] ntdll: let an inherited Unix pipe behave like the anonymous pipe a Windows child gets as stdio
+
+A Windows process started from a shell gets Unix pipes as its stdio, and the server keeps them as plain files of type
+FD_TYPE_CHAR, not as named pipes. On Windows the stdio of a child is an anonymous pipe, which is a named pipe, and libuv
+(Node, Electron) treats it as one: SetNamedPipeHandleState(PIPE_READMODE_BYTE | PIPE_WAIT) fails with
+STATUS_OBJECT_TYPE_MISMATCH, which reaches Node as "Error: open EBADF at new Socket … at process.getStderr", and
+FlushFileBuffers fails with EINVAL from fsync(): "Failed to sync '<stdout>': Invalid parameter". GeoGuessr Steam Edition,
+an Electron app, stops with "A JavaScript error occurred in the main process" (#238).
+
+FilePipeInformation on an inherited Unix pipe or socket accepts byte mode and blocking, which is what it is, and refuses
+message mode as Windows does with a byte-mode pipe; fsync() of one, which has nothing to flush, succeeds. Named pipes and
+everything else are unchanged.
+
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5128,6 +5128,27 @@
+ }
+ 
+ 
++/* [pgs] Whether the Unix fd behind a handle is a pipe or a socket: the stdio of a process started from a shell, which the
++ * server keeps as a plain file and not as one of its named pipes. */
++static BOOL is_unix_pipe_fd( int fd )
++{
++    struct stat st;
++
++    return !fstat( fd, &st ) && (S_ISFIFO( st.st_mode ) || S_ISSOCK( st.st_mode ));
++}
++
++static BOOL is_unix_pipe_handle( HANDLE handle )
++{
++    int fd, needs_close;
++    BOOL ret;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return FALSE;
++    ret = is_unix_pipe_fd( fd );
++    if (needs_close) close( fd );
++    return ret;
++}
++
++
+ /******************************************************************************
+  *              NtSetInformationFile   (NTDLL.@)
+  */
+@@ -5220,6 +5241,11 @@
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++
++            /* [pgs] On Windows the stdio of a child is an anonymous pipe, which is a named pipe: SetNamedPipeHandleState works
++             * on it. An inherited Unix pipe is byte mode and blocking already; message mode it cannot do. */
++            if (status && is_unix_pipe_handle( handle ))
++                status = (info->CompletionMode || info->ReadMode) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -6781,7 +6807,8 @@
+ 
+     if (!ret && (type == FD_TYPE_FILE || type == FD_TYPE_DIR || type == FD_TYPE_CHAR))
+     {
+-        if (fsync(fd)) ret = errno_to_status( errno );
++        /* [pgs] Nothing to flush in a pipe or a socket, and Linux says EINVAL; FlushFileBuffers on a pipe succeeds on Windows. */
++        if (fsync(fd)) ret = (errno == EINVAL && is_unix_pipe_fd( fd )) ? STATUS_SUCCESS : errno_to_status( errno );
+         io->Status      = ret;
+         io->Information = 0;
+     }

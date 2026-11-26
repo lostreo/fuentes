@@ -1,0 +1,80 @@
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -68,6 +68,17 @@
+ 
+ static pthread_mutex_t kbd_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* Play GameSpace (#90): XkbKeycodeToKeysym() returns NoSymbol for every key when the X server has
++ * no XKEYBOARD extension. Then no layout matches, and every key gets an arbitrary scancode from
++ * 0x60 up, which DirectInput games read instead of the virtual key: DOSBox (SDL 1.2) ignores the
++ * whole keyboard. XKeycodeToKeysym() reads the core keyboard mapping instead, as Wine did before
++ * it moved to XKB. With XKB present nothing changes. */
++static KeySym keycode_to_keysym( Display *display, KeyCode keycode, int index )
++{
++    if (XkbUseExtension( display, NULL, NULL )) return XkbKeycodeToKeysym( display, keycode, 0, index );
++    return XKeycodeToKeysym( display, keycode, index );
++}
++
+ static char KEYBOARD_MapDeadKeysym(KeySym keysym);
+ 
+ /* Keyboard translation tables */
+@@ -1464,7 +1475,7 @@
+   for (keyc = min_keycode; keyc <= max_keycode; keyc++) {
+       /* get data for keycode from X server */
+       for (i = 0; i < syms; i++) {
+-        if (!(keysym = XkbKeycodeToKeysym( display, keyc, 0, i ))) continue;
++        if (!(keysym = keycode_to_keysym( display, keyc, i ))) continue;
+ 	/* Allow both one-byte and two-byte national keysyms */
+ 	if ((keysym < 0x8000) && (keysym != ' '))
+         {
+@@ -1597,12 +1608,12 @@
+ 		int k;
+ 
+ 		for (k = 0; k < keysyms_per_keycode; k += 1)
+-                    if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Num_Lock)
++                    if (keycode_to_keysym( display, *kcp, k ) == XK_Num_Lock)
+ 		    {
+                         NumLockMask = 1 << i;
+                         TRACE_(key)("NumLockMask is %x\n", NumLockMask);
+ 		    }
+-                    else if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Scroll_Lock)
++                    else if (keycode_to_keysym( display, *kcp, k ) == XK_Scroll_Lock)
+ 		    {
+                         ScrollLockMask = 1 << i;
+                         TRACE_(key)("ScrollLockMask is %x\n", ScrollLockMask);
+@@ -1654,7 +1665,7 @@
+ 	      /* we seem to need to search the layout-dependent scancodes */
+ 	      int maxlen=0,maxval=-1,ok;
+ 	      for (i=0; i<syms; i++) {
+-		keysym = XkbKeycodeToKeysym( display, keyc, 0, i );
++		keysym = keycode_to_keysym( display, keyc, i );
+ 		if ((keysym<0x8000) && (keysym!=' '))
+                 {
+                     if (!XkbTranslateKeySym(display, &keysym, 0, &ckey[i], 1, NULL))
+@@ -1804,7 +1815,7 @@
+     for (scan = 0x60, keyc = min_keycode; keyc <= max_keycode; keyc++)
+       if (keyc2vkey[keyc]&&!keyc2scan[keyc]) {
+ 	const char *ksname;
+-	keysym = XkbKeycodeToKeysym( display, keyc, 0, 0 );
++	keysym = keycode_to_keysym( display, keyc, 0 );
+ 	ksname = XKeysymToString(keysym);
+ 	if (!ksname) ksname = "NoSymbol";
+ 
+@@ -1912,7 +1923,7 @@
+     }
+ 
+     for (index = 0; index < 4; index++) /* find shift state */
+-        if (XkbKeycodeToKeysym( display, keycode, 0, index ) == keysym) break;
++        if (keycode_to_keysym( display, keycode, index ) == keysym) break;
+ 
+     pthread_mutex_unlock( &kbd_mutex );
+ 
+@@ -2162,7 +2173,7 @@
+       INT rc;
+ 
+       keyc = (KeyCode) keyi;
+-      keys = XkbKeycodeToKeysym( display, keyc, 0, 0 );
++      keys = keycode_to_keysym( display, keyc, 0 );
+       name = XKeysymToString(keys);
+ 
+       if (name && (vkey == VK_SHIFT || vkey == VK_CONTROL || vkey == VK_MENU))

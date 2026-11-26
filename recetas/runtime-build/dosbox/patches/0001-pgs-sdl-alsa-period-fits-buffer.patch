@@ -1,0 +1,22 @@
+diff -ruN a/src/audio/alsa/SDL_alsa_audio.c b/src/audio/alsa/SDL_alsa_audio.c
+--- a/src/audio/alsa/SDL_alsa_audio.c	2026-09-23 12:18:41.526570762 +0000
++++ b/src/audio/alsa/SDL_alsa_audio.c	2026-09-23 12:18:41.526570762 +0000
+@@ -571,6 +571,18 @@
+ 
+     this->spec.samples = persize;
+ 
++    /* Play GameSpace (#93): un plugin puede dejar un bufer mas pequeno que el periodo pedido (el
++     * android_aserver de Winlator da periodo 1024 y bufer 768). Con periodos que no caben en el
++     * bufer no suena nada; con periodos de bufer o menos, si (medido: 768 y 512). Se escribe de
++     * bufer en bufer, y SDL convierte al tamano que pidio la aplicacion. */
++    {
++        snd_pcm_uframes_t bufsize = 0;
++        if (ALSA_snd_pcm_hw_params_get_buffer_size(hwparams, &bufsize) >= 0 &&
++            bufsize > 0 && bufsize < persize) {
++            this->spec.samples = (Uint16)bufsize;
++        }
++    }
++
+     /* This is useful for debugging */
+     if (SDL_getenv("SDL_AUDIO_ALSA_DEBUG")) {
+         snd_pcm_uframes_t bufsize;

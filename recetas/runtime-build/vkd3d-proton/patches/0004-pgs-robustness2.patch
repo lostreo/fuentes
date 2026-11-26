@@ -1,0 +1,37 @@
+From 92f8df0dd5cb714daf673692dd3a9a48987b8ba1 Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Tue, 6 Oct 2026 16:08:31 +0000
+Subject: [PATCH 4/4] [vkd3d-proton] Lostreo: do not require
+ robustBufferAccess2 and robustImageAccess2
+
+Mali drivers (Mali-G715 r54, Pixel 9) expose VK_EXT_robustness2 with
+nullDescriptor but without robustBufferAccess2 or robustImageAccess2, and
+vkd3d-proton refused the device. nullDescriptor is still required.
+
+Warn instead of failing, as our DXVK does for robustBufferAccess2 (its patch
+0016): the features are enabled whenever the device has them, and without
+them out-of-bounds reads may return other data instead of zero. Devices with
+both features are unchanged.
+
+Lostreo task #227.
+---
+ libs/vkd3d/device.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index aedf24c..2f65b01 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3331,8 +3331,7 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+     if (!physical_device_info->robustness2_features.robustBufferAccess2 ||
+             !physical_device_info->robustness2_features.robustImageAccess2)
+     {
+-        ERR("Robustness2 features not supported. This is required.\n");
+-        return E_INVALIDARG;
++        WARN("Robustness2 robust access not supported: out-of-bounds accesses may not return zero.\n");
+     }
+ 
+     if (!physical_device_info->robustness2_features.nullDescriptor)
+-- 
+2.43.0
+

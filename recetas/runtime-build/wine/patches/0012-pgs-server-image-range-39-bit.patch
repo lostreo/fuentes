@@ -1,0 +1,49 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] server: a range for 64-bit image addresses that exists with a 39-bit address space
+
+The server gives every 64-bit DLL an address from 0x600000000000-0x700000000000, so that it maps at the same
+place in every process, as on Windows. On arm64 Android the address space has 39 bits (512 GB, measured on a
+Pixel 9 and a POCO F6), that range does not exist, and each process mapped its DLLs top-down wherever it could:
+kernel32 at 0x7FFFEE0000 in the first process of the session and at 0x27F.../0x280... in the others. The Steam
+client injects into a 64-bit game with a thread that starts at its own kernel32!LoadLibraryW, and the game
+crashed 2 s after starting (#224).
+
+Probe the top of the upstream range when the server starts; if a page cannot be mapped there, use
+0x2000000000-0x3000000000 (128-192 GB), free in all ten Wine processes of a DOOM session on the Pixel: above the
+areas Wine reserves (up to 12.5 GB) and below the Unix libraries Box64 loads (from 252 GB). With a larger
+address space nothing changes. The 32-bit range already fits.
+
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -268,11 +268,30 @@
+     return (size + mask) & ~mask;
+ }
+ 
++/* [pgs] Whether a page can be mapped at addr: with a smaller address space than x86_64 Linux (39 bits on arm64
++ * Android, through Box64), the kernel puts the mapping somewhere else. */
++static int is_map_address_usable( client_ptr_t addr )
++{
++    void *ptr = mmap( (void *)(unsigned long)addr, host_page_mask + 1, PROT_NONE,
++                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0 );
++
++    if (ptr == MAP_FAILED) return 0;
++    munmap( ptr, host_page_mask + 1 );
++    return ptr == (void *)(unsigned long)addr;
++}
++
+ void init_memory(void)
+ {
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
+     free_map_addr( 0x60000000, 0x1c000000 );
+-    free_map_addr( 0x600000000000, 0x100000000000 );
++    /* [pgs] The range for 64-bit images is given from its top downwards. With a 39-bit address space it does not
++     * exist: no process could map a DLL where the server says, each one put it elsewhere, and a program that
++     * starts a thread in another process at its own kernel32!LoadLibraryW (the Steam client) crashed it. Then a
++     * range free in every Wine process there: above the areas reserved by Wine and below the Unix libraries. */
++    if (is_map_address_usable( 0x6fffffff0000 ))
++        free_map_addr( 0x600000000000, 0x100000000000 );
++    else
++        free_map_addr( 0x2000000000, 0x1000000000 );
+ }
+ 
+ static void ranges_dump( struct object *obj, int verbose )

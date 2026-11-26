@@ -1,0 +1,46 @@
+--- a/dlls/dinput/joystick_hid.c
++++ b/dlls/dinput/joystick_hid.c
+@@ -1364,10 +1364,42 @@
+     return enum_objects( impl, filter, flags, callback, context );
+ }
+ 
++/* Play GameSpace (#53): tell the app that the game reads the gamepad through DirectInput (or winmm, which goes
++ * through here), so that it stops translating the gamepad to keys; with both, every action arrives twice. It counts
++ * reads, not Acquire: MDK acquires the joystick at start and only reads it once "Enable Joystick" is on, and until
++ * then the translation is what makes the gamepad do anything. GetDeviceState and GetDeviceData both poll. The count
++ * goes to offset 32 of the gamepad state file, after the XInput count that our xinput DLLs write at 28, and only at
++ * 1, 2, 4, 8...: the app only needs to know it is not zero, and a game reads many times a second. */
++static void pgs_count_gamepad_read(void)
++{
++    static LONG count;
++    OVERLAPPED ovl = {0};
++    WCHAR path[MAX_PATH];
++    DWORD written;
++    LONG value;
++    HANDLE file;
++
++    value = InterlockedIncrement( &count );
++    if (value & (value - 1)) return;
++    if (!GetEnvironmentVariableW( L"PGS_GAMEPAD_STATE", path, ARRAY_SIZE(path) )) return;
++    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return;
++    ovl.Offset = 32;
++    WriteFile( file, &value, sizeof(value), &written, &ovl );
++    CloseHandle( file );
++    TRACE( "gamepad read by the game, count %ld\n", value );
++}
++
++static HRESULT hid_joystick_poll( IDirectInputDevice8W *iface )
++{
++    pgs_count_gamepad_read();
++    return DI_NOEFFECT; /* what dinput_device_Poll returned with no poll callback */
++}
++
+ static const struct dinput_device_vtbl hid_joystick_vtbl =
+ {
+     hid_joystick_destroy,
+-    NULL,
++    hid_joystick_poll,
+     hid_joystick_read,
+     hid_joystick_acquire,
+     hid_joystick_unacquire,

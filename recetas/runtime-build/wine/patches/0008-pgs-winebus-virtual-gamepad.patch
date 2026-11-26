@@ -1,0 +1,443 @@
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -8,6 +8,7 @@
+ 
+ SOURCES = \
+ 	bus_iohid.c \
++	bus_pgs.c \
+ 	bus_sdl.c \
+ 	bus_udev.c \
+ 	hid.c \
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1272,6 +1272,19 @@
+     return bus_main_thread_start(&bus);
+ }
+ 
++/* Play GameSpace (#53): the gamepad of the app, from the state file in PGS_GAMEPAD_STATE (bus_pgs.c). */
++static NTSTATUS pgs_driver_init(void)
++{
++    struct bus_main_params bus =
++    {
++        .name = L"PGS",
++        .init_args = &options,
++        .init_code = pgs_init,
++        .wait_code = pgs_wait,
++    };
++    return bus_main_thread_start(&bus);
++}
++
+ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+ {
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation(irp);
+@@ -1291,6 +1304,7 @@
+         if (!sdl_driver_init()) options.disable_input = TRUE;
+         udev_driver_init();
+         iohid_driver_init();
++        pgs_driver_init();
+ 
+         irp->IoStatus.Status = STATUS_SUCCESS;
+         break;
+@@ -1301,6 +1315,7 @@
+         winebus_call(sdl_stop, NULL);
+         winebus_call(udev_stop, NULL);
+         winebus_call(iohid_stop, NULL);
++        winebus_call(pgs_stop, NULL);
+ 
+         WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
+         while (bus_count--) CloseHandle(bus_thread[bus_count]);
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -234,6 +234,10 @@
+ extern NTSTATUS iohid_bus_wait(void *);
+ extern NTSTATUS iohid_bus_stop(void *);
+ 
++extern NTSTATUS pgs_bus_init(void *);
++extern NTSTATUS pgs_bus_wait(void *);
++extern NTSTATUS pgs_bus_stop(void *);
++
+ extern void bus_event_cleanup(struct bus_event *event);
+ extern void bus_event_queue_destroy(struct list *queue);
+ extern BOOL bus_event_queue_device_removed(struct list *queue, struct unix_device *device);
+--- a/dlls/winebus.sys/unixlib.c
++++ b/dlls/winebus.sys/unixlib.c
+@@ -319,6 +319,9 @@
+     unix_device_set_output_report,
+     unix_device_get_feature_report,
+     unix_device_set_feature_report,
++    pgs_bus_init,
++    pgs_bus_wait,
++    pgs_bus_stop,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -153,6 +153,9 @@
+     device_set_output_report,
+     device_get_feature_report,
+     device_set_feature_report,
++    pgs_init,
++    pgs_wait,
++    pgs_stop,
+     unix_funcs_count,
+ };
+ 
+--- /dev/null
++++ b/dlls/winebus.sys/bus_pgs.c
+@@ -0,0 +1,355 @@
++/*
++ * Play GameSpace virtual gamepad bus
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Play GameSpace (#53): on Android Wine sees no gamepad at all: it is built without udev, the rootfs has no SDL,
++ * and an app cannot open /dev/input. The app publishes the state of its gamepad (the one on the screen or a
++ * physical one) in a 36-byte file whose Windows path is in PGS_GAMEPAD_STATE; our own xinput DLLs read it. This
++ * bus reads the same file and exposes it as one HID gamepad with the id of an Xbox 360 controller, so that the
++ * games that read their gamepad through DirectInput or winmm see it too, and see it the way they would see an
++ * Xbox 360 controller on Windows.
++ *
++ * The file, little-endian: 'PGSG', sequence, connected, XINPUT_GAMEPAD (buttons, triggers, sticks), the sequence
++ * again; then the XInput and DirectInput counts, which this bus does not touch. A read where the two sequences
++ * differ caught the app writing, and is ignored. */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <time.h>
++#include <pthread.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/wdm.h"
++#include "ddk/hidtypes.h"
++#include "hidusage.h"
++
++#include "wine/debug.h"
++#include "wine/hid.h"
++#include "wine/unixlib.h"
++
++#include "unix_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(hid);
++
++#pragma pack(push,1)
++struct pgs_state
++{
++    UINT32 magic;
++    UINT32 seq;
++    UINT32 connected;
++    UINT16 buttons;
++    BYTE left_trigger;
++    BYTE right_trigger;
++    INT16 thumb_lx;
++    INT16 thumb_ly;
++    INT16 thumb_rx;
++    INT16 thumb_ry;
++    UINT32 seq_end;
++};
++#pragma pack(pop)
++
++#define PGS_MAGIC 0x47534750 /* 'PGSG' */
++#define PGS_POLL_US 4000
++
++/* XINPUT_GAMEPAD buttons */
++#define PGS_DPAD_UP        0x0001
++#define PGS_DPAD_DOWN      0x0002
++#define PGS_DPAD_LEFT      0x0004
++#define PGS_DPAD_RIGHT     0x0008
++#define PGS_START          0x0010
++#define PGS_BACK           0x0020
++#define PGS_LEFT_THUMB     0x0040
++#define PGS_RIGHT_THUMB    0x0080
++#define PGS_LEFT_SHOULDER  0x0100
++#define PGS_RIGHT_SHOULDER 0x0200
++#define PGS_A              0x1000
++#define PGS_B              0x2000
++#define PGS_X              0x4000
++#define PGS_Y              0x8000
++
++struct pgs_device
++{
++    struct unix_device unix_device;
++    BOOL started;
++};
++
++static pthread_mutex_t pgs_cs = PTHREAD_MUTEX_INITIALIZER;
++static struct list event_queue = LIST_INIT(event_queue);
++static struct pgs_device *pgs_gamepad;
++static char *state_path;
++static int state_fd = -1;
++static UINT32 last_seq;
++static int quit;
++
++static inline struct pgs_device *impl_from_unix_device(struct unix_device *iface)
++{
++    return CONTAINING_RECORD(iface, struct pgs_device, unix_device);
++}
++
++static void pgs_device_destroy(struct unix_device *iface)
++{
++}
++
++static NTSTATUS pgs_device_start(struct unix_device *iface)
++{
++    struct pgs_device *impl = impl_from_unix_device(iface);
++
++    pthread_mutex_lock(&pgs_cs);
++    impl->started = TRUE;
++    last_seq = 0; /* send the current state again */
++    pthread_mutex_unlock(&pgs_cs);
++
++    return STATUS_SUCCESS;
++}
++
++static void pgs_device_stop(struct unix_device *iface)
++{
++    struct pgs_device *impl = impl_from_unix_device(iface);
++
++    pthread_mutex_lock(&pgs_cs);
++    impl->started = FALSE;
++    if (pgs_gamepad == impl) pgs_gamepad = NULL;
++    pthread_mutex_unlock(&pgs_cs);
++}
++
++static NTSTATUS pgs_device_haptics_start(struct unix_device *iface, UINT duration_ms,
++                                         USHORT rumble_intensity, USHORT buzz_intensity,
++                                         USHORT left_intensity, USHORT right_intensity)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS pgs_device_haptics_stop(struct unix_device *iface)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS pgs_device_physical_device_control(struct unix_device *iface, USAGE control)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS pgs_device_physical_device_set_gain(struct unix_device *iface, BYTE percent)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS pgs_device_physical_effect_control(struct unix_device *iface, BYTE index,
++                                                   USAGE control, BYTE iterations)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS pgs_device_physical_effect_update(struct unix_device *iface, BYTE index,
++                                                  struct effect_params *params)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static const struct hid_device_vtbl pgs_device_vtbl =
++{
++    pgs_device_destroy,
++    pgs_device_start,
++    pgs_device_stop,
++    pgs_device_haptics_start,
++    pgs_device_haptics_stop,
++    pgs_device_physical_device_control,
++    pgs_device_physical_device_set_gain,
++    pgs_device_physical_effect_control,
++    pgs_device_physical_effect_update,
++};
++
++/* The same layout as an SDL game controller in bus_sdl.c: sticks, triggers, a hat for the d-pad, and buttons
++ * A B X Y LB RB Back Start LS RS, then the d-pad again as buttons 10 (up) 11 (right) 12 (down) 13 (left). */
++static void set_report_from_state(struct unix_device *iface, const struct pgs_state *state)
++{
++    static const struct { UINT16 bit; ULONG button; } buttons[] =
++    {
++        {PGS_A, 0}, {PGS_B, 1}, {PGS_X, 2}, {PGS_Y, 3},
++        {PGS_LEFT_SHOULDER, 4}, {PGS_RIGHT_SHOULDER, 5}, {PGS_BACK, 6}, {PGS_START, 7},
++        {PGS_LEFT_THUMB, 8}, {PGS_RIGHT_THUMB, 9},
++        {PGS_DPAD_UP, 10}, {PGS_DPAD_RIGHT, 11}, {PGS_DPAD_DOWN, 12}, {PGS_DPAD_LEFT, 13},
++    };
++    UINT16 pressed = state->connected ? state->buttons : 0;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(buttons); i++)
++        hid_device_set_button(iface, buttons[i].button, !!(pressed & buttons[i].bit));
++
++    hid_device_set_hatswitch_x(iface, 0, (pressed & PGS_DPAD_RIGHT) ? +1 : (pressed & PGS_DPAD_LEFT) ? -1 : 0);
++    hid_device_set_hatswitch_y(iface, 0, (pressed & PGS_DPAD_DOWN) ? +1 : (pressed & PGS_DPAD_UP) ? -1 : 0);
++
++    /* XInput values already follow the XUSB convention, up positive, which is where bus_sdl.c converts SDL's to. */
++    hid_device_set_abs_axis(iface, 0, state->connected ? state->thumb_lx : 0);
++    hid_device_set_abs_axis(iface, 1, state->connected ? state->thumb_ly : 0);
++    hid_device_set_abs_axis(iface, 2, state->connected ? state->thumb_rx : 0);
++    hid_device_set_abs_axis(iface, 3, state->connected ? state->thumb_ry : 0);
++    hid_device_set_abs_axis(iface, 4, state->connected ? state->left_trigger * 32767 / 255 : 0);
++    hid_device_set_abs_axis(iface, 5, state->connected ? state->right_trigger * 32767 / 255 : 0);
++}
++
++static BOOL read_state(struct pgs_state *state)
++{
++    if (state_fd < 0 && (state_fd = open(state_path, O_RDONLY | O_CLOEXEC)) < 0) return FALSE;
++    if (pread(state_fd, state, sizeof(*state), 0) != sizeof(*state))
++    {
++        close(state_fd);
++        state_fd = -1;
++        return FALSE;
++    }
++    return state->magic == PGS_MAGIC && state->seq == state->seq_end;
++}
++
++static void poll_state(void)
++{
++    struct unix_device *iface;
++    struct pgs_state state;
++
++    if (!pgs_gamepad || !pgs_gamepad->started) return;
++    if (!read_state(&state) || state.seq == last_seq) return;
++    last_seq = state.seq;
++
++    iface = &pgs_gamepad->unix_device;
++    set_report_from_state(iface, &state);
++    bus_event_queue_input_report(&event_queue, iface, iface->hid_device_state.report_buf,
++                                 iface->hid_device_state.report_len);
++}
++
++/* The path comes in Windows form, Z:\data\...; the unix side reads it as /data/... */
++static char *unix_path_from_env(void)
++{
++    const char *value = getenv("PGS_GAMEPAD_STATE");
++    char *path, *p;
++
++    if (!value || !value[0]) return NULL;
++    if ((value[0] == 'Z' || value[0] == 'z') && value[1] == ':') value += 2;
++    if (!(path = strdup(value))) return NULL;
++    for (p = path; *p; p++) if (*p == '\\') *p = '/';
++    return path;
++}
++
++NTSTATUS pgs_bus_init(void *args)
++{
++    static const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
++    struct device_desc desc =
++    {
++        .vid = 0x045e,
++        .pid = 0x028e, /* Xbox 360 Controller */
++        .version = 0x0114,
++        .input = -1,
++        .is_gamepad = TRUE,
++        .manufacturer = {'P','l','a','y',' ','G','a','m','e','S','p','a','c','e',0},
++        .product = {'C','o','n','t','r','o','l','l','e','r',' ','(','X','B','O','X',' ','3','6','0',' ',
++                    'F','o','r',' ','W','i','n','d','o','w','s',')',0},
++        .serialnumber = {'P','G','S','0',0},
++    };
++    struct unix_device *iface;
++    struct pgs_state state;
++
++    if (!(state_path = unix_path_from_env()))
++    {
++        TRACE("PGS_GAMEPAD_STATE is not set, no virtual gamepad\n");
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    if (!(pgs_gamepad = hid_device_create(&pgs_device_vtbl, sizeof(struct pgs_device))))
++    {
++        free(state_path);
++        state_path = NULL;
++        return STATUS_NO_MEMORY;
++    }
++    iface = &pgs_gamepad->unix_device;
++
++    if (!hid_device_begin_report_descriptor(iface, &device_usage) || !hid_device_add_gamepad(iface) ||
++        !hid_device_end_report_descriptor(iface))
++    {
++        iface->vtbl->destroy(iface);
++        pgs_gamepad = NULL;
++        free(state_path);
++        state_path = NULL;
++        return STATUS_NO_MEMORY;
++    }
++
++    memset(&state, 0, sizeof(state));
++    if (read_state(&state)) last_seq = state.seq;
++    set_report_from_state(iface, &state);
++
++    MESSAGE("Play GameSpace: virtual gamepad from %s\n", state_path);
++    bus_event_queue_device_created(&event_queue, iface, &desc);
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS pgs_bus_wait(void *args)
++{
++    struct bus_event *result = args;
++
++    /* cleanup previously returned event */
++    bus_event_cleanup(result);
++
++    for (;;)
++    {
++        pthread_mutex_lock(&pgs_cs);
++        if (quit)
++        {
++            pthread_mutex_unlock(&pgs_cs);
++            break;
++        }
++        if (bus_event_queue_pop(&event_queue, result))
++        {
++            pthread_mutex_unlock(&pgs_cs);
++            return STATUS_PENDING;
++        }
++        poll_state();
++        if (!list_empty(&event_queue))
++        {
++            pthread_mutex_unlock(&pgs_cs);
++            continue;
++        }
++        pthread_mutex_unlock(&pgs_cs);
++        usleep(PGS_POLL_US);
++    }
++
++    TRACE("PGS main loop exiting\n");
++    bus_event_queue_destroy(&event_queue);
++    if (state_fd >= 0) close(state_fd);
++    state_fd = -1;
++    free(state_path);
++    state_path = NULL;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS pgs_bus_stop(void *args)
++{
++    pthread_mutex_lock(&pgs_cs);
++    quit = 1;
++    pthread_mutex_unlock(&pgs_cs);
++    return STATUS_SUCCESS;
++}

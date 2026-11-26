@@ -1,0 +1,287 @@
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -24,6 +24,7 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
+ #include <stdarg.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -307,11 +308,78 @@
+     return entry;
+ }
+ 
++/* Play GameSpace (#155): Android 16 does not let an app bind a NETLINK_ROUTE socket (EACCES), and glibc's
++ * if_nameindex() only uses netlink: it returned NULL, update_if_table() walked it with if_list_lock held, the
++ * thread faulted and every later caller waited on the lock for ever. The ioctls are still allowed: SIOCGIFNAME by
++ * index, which is what if_indextoname() does, and SIOCGIFCONF for the interfaces with an IPv4 address. Indices are
++ * scanned until 64 in a row are missing; SIOCGIFCONF catches one beyond such a gap if it has an address. */
++#if defined(SIOCGIFNAME) && defined(SIOCGIFCONF) && defined(SIOCGIFINDEX)
++static void add_entry_ioctl( UINT index, const char *name, unsigned int *append_count )
++{
++    char unix_name[IFNAMSIZ];
++
++    memcpy( unix_name, name, IFNAMSIZ );
++    unix_name[IFNAMSIZ - 1] = 0;
++    if (!find_entry_from_index( index ) && add_entry( index, unix_name )) ++*append_count;
++}
++
++static unsigned int update_if_table_ioctl( void )
++{
++    unsigned int append_count = 0, index, missing = 0;
++    struct ifreq req;
++    struct ifconf ifc;
++    char buf[8192];
++    int fd, i;
++
++    if ((fd = socket( PF_INET, SOCK_DGRAM, 0 )) == -1) return 0;
++
++    for (index = 1; missing < 64 && index < 65536; index++)
++    {
++        memset( &req, 0, sizeof(req) );
++        req.ifr_ifindex = index;
++        if (ioctl( fd, SIOCGIFNAME, &req ))
++        {
++            if (errno != ENODEV) break;
++            missing++;
++            continue;
++        }
++        missing = 0;
++        add_entry_ioctl( index, req.ifr_name, &append_count );
++    }
++
++    ifc.ifc_len = sizeof(buf);
++    ifc.ifc_buf = buf;
++    if (!ioctl( fd, SIOCGIFCONF, &ifc ))
++    {
++        for (i = 0; i < ifc.ifc_len / (int)sizeof(struct ifreq); i++)
++        {
++            memset( &req, 0, sizeof(req) );
++            memcpy( req.ifr_name, ifc.ifc_req[i].ifr_name, IFNAMSIZ );
++            if (!ioctl( fd, SIOCGIFINDEX, &req )) add_entry_ioctl( req.ifr_ifindex, req.ifr_name, &append_count );
++        }
++    }
++    close( fd );
++    return append_count;
++}
++#else
++static unsigned int update_if_table_ioctl( void )
++{
++    return 0;
++}
++#endif
++
+ static unsigned int update_if_table( void )
+ {
+     struct if_nameindex *indices = if_nameindex(), *entry;
+     unsigned int append_count = 0;
+ 
++    if (!indices)
++    {
++        static int warned;
++        if (!warned++) WARN( "if_nameindex failed, errno %d; interfaces from ioctls\n", errno );
++        return update_if_table_ioctl();
++    }
++
+     for (entry = indices; entry->if_index; entry++)
+     {
+         if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -23,9 +23,14 @@
+ #endif
+ 
+ #include "config.h"
++#include <errno.h>
+ #include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
++#include <sys/ioctl.h>
+ 
+ #ifdef HAVE_NET_ROUTE_H
+ #include <net/route.h>
+@@ -181,6 +186,99 @@
+     return nsi_popcount( addr->s_addr );
+ }
+ 
++#ifdef HAVE_IFADDRS_H
++/* Play GameSpace (#155): Android 16 does not let an app bind a NETLINK_ROUTE socket (EACCES), and glibc's
++ * getifaddrs() only uses netlink, so every table built from it came out empty. SIOCGIFCONF is still allowed: it
++ * lists the interfaces that have an IPv4 address, and SIOCGIFFLAGS and SIOCGIFNETMASK give the rest of what this
++ * file reads (ifa_name, ifa_addr, ifa_netmask, ifa_flags). IPv6 addresses cannot be had that way. The list is one
++ * block, marked in ifa_data so that nsi_freeifaddrs() knows it is ours. */
++struct ioctl_ifaddr
++{
++    struct ifaddrs ifa;
++    struct sockaddr_in addr;
++    struct sockaddr_in netmask;
++    char name[IFNAMSIZ];
++};
++
++static char ioctl_ifaddrs_marker;
++
++static int ioctl_getifaddrs( struct ifaddrs **addrs )
++{
++    struct ioctl_ifaddr *list;
++    struct ifconf ifc;
++    char *buf = NULL, *new_buf;
++    int fd, count, i, n = 0, size = 4096;
++
++    *addrs = NULL;
++    if ((fd = socket( AF_INET, SOCK_DGRAM, 0 )) == -1) return -1;
++    for (;;)
++    {
++        if (!(new_buf = realloc( buf, size ))) goto fail;
++        buf = new_buf;
++        ifc.ifc_len = size;
++        ifc.ifc_buf = buf;
++        if (ioctl( fd, SIOCGIFCONF, &ifc ) == -1) goto fail;
++        if (ifc.ifc_len + (int)sizeof(struct ifreq) <= size) break;
++        size *= 2;
++    }
++
++    count = ifc.ifc_len / sizeof(struct ifreq);
++    if (!(list = calloc( count ? count : 1, sizeof(*list) ))) goto fail;
++    for (i = 0; i < count; i++)
++    {
++        struct ioctl_ifaddr *entry = &list[n];
++        struct ifreq *ifr = &ifc.ifc_req[i], req;
++
++        if (ifr->ifr_addr.sa_family != AF_INET) continue;
++        memcpy( entry->name, ifr->ifr_name, IFNAMSIZ );
++        entry->name[IFNAMSIZ - 1] = 0;
++        memcpy( &entry->addr, &ifr->ifr_addr, sizeof(entry->addr) );
++        entry->ifa.ifa_name = entry->name;
++        entry->ifa.ifa_addr = (struct sockaddr *)&entry->addr;
++        entry->ifa.ifa_data = &ioctl_ifaddrs_marker;
++
++        memset( &req, 0, sizeof(req) );
++        memcpy( req.ifr_name, entry->name, IFNAMSIZ );
++        if (!ioctl( fd, SIOCGIFFLAGS, &req )) entry->ifa.ifa_flags = (unsigned short)req.ifr_flags;
++        memset( &req, 0, sizeof(req) );
++        memcpy( req.ifr_name, entry->name, IFNAMSIZ );
++        if (!ioctl( fd, SIOCGIFNETMASK, &req ))
++        {
++            memcpy( &entry->netmask, &req.ifr_netmask, sizeof(entry->netmask) );
++            entry->netmask.sin_family = AF_INET;
++            entry->ifa.ifa_netmask = (struct sockaddr *)&entry->netmask;
++        }
++        if (n) list[n - 1].ifa.ifa_next = &entry->ifa;
++        n++;
++    }
++    close( fd );
++    free( buf );
++    if (n) *addrs = &list[0].ifa;
++    else free( list );
++    return 0;
++
++fail:
++    close( fd );
++    free( buf );
++    return -1;
++}
++
++static int nsi_getifaddrs( struct ifaddrs **addrs )
++{
++    static int warned;
++
++    if (!getifaddrs( addrs )) return 0;
++    if (!warned++) WARN( "getifaddrs failed, errno %d; only the IPv4 addresses from SIOCGIFCONF\n", errno );
++    return ioctl_getifaddrs( addrs );
++}
++
++static void nsi_freeifaddrs( struct ifaddrs *addrs )
++{
++    if (addrs && addrs->ifa_data == &ioctl_ifaddrs_marker) free( addrs );
++    else freeifaddrs( addrs );
++}
++#endif
++
+ static UINT mask_v6_to_prefix( struct in6_addr *addr )
+ {
+     UINT ret;
+@@ -832,7 +930,7 @@
+     UINT num = 0, scope_id = 0xffffffff;
+     NET_LUID luid;
+ 
+-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++    if (nsi_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+ 
+     if (fam == AF_INET6) addr_scopes = get_ipv6_addr_scope_table( &addr_scopes_size );
+ 
+@@ -933,7 +1031,7 @@
+         }
+         if (!count)
+         {
+-            freeifaddrs( addrs );
++            nsi_freeifaddrs( addrs );
+             free( addr_scopes );
+             return STATUS_SUCCESS;
+         }
+@@ -943,7 +1041,7 @@
+         if (dyn) ++dyn;
+         if (stat) ++stat;
+     }
+-    freeifaddrs( addrs );
++    nsi_freeifaddrs( addrs );
+     free( addr_scopes );
+ 
+     if (!count) return STATUS_NOT_FOUND;
+@@ -1063,7 +1161,7 @@
+     TRACE( "%p %d %p %d %p %d %p %d %p\n", key_data, key_size, rw_data, rw_size,
+            dynamic_data, dynamic_size, static_data, static_size, count );
+ 
+-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++    if (nsi_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+ 
+     for (entry = addrs; entry; entry = entry->ifa_next)
+     {
+@@ -1080,7 +1178,7 @@
+         num++;
+     }
+ 
+-    freeifaddrs( addrs );
++    nsi_freeifaddrs( addrs );
+ 
+     if (!want_data || num <= *count) *count = num;
+     else status = STATUS_BUFFER_OVERFLOW;
+@@ -1120,7 +1218,7 @@
+ 
+     if (!convert_luid_to_unix_name( &key6->luid, &unix_name )) return STATUS_NOT_FOUND;
+ 
+-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++    if (nsi_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+ 
+     for (entry = addrs; entry; entry = entry->ifa_next)
+     {
+@@ -1137,7 +1235,7 @@
+         break;
+     }
+ 
+-    freeifaddrs( addrs );
++    nsi_freeifaddrs( addrs );
+     return status;
+ }
+ 
+@@ -1506,7 +1604,7 @@
+         FILE *fp;
+ 
+         /* Loopback routes are not present in /proc/net/routes, add those explicitly. */
+-        if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++        if (nsi_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+         for (ifentry = addrs; ifentry; ifentry = ifentry->ifa_next)
+         {
+             if (!(ifentry->ifa_flags & IFF_LOOPBACK)) continue;
+@@ -1541,7 +1639,7 @@
+             num++;
+             break;
+         }
+-        freeifaddrs( addrs );
++        nsi_freeifaddrs( addrs );
+ 
+         /* Play GameSpace (#131): Android does not let an app read /proc/net/route (EACCES). Returning
+          * STATUS_NOT_SUPPORTED here made GetAdaptersAddresses() fail with ERROR_NOT_SUPPORTED whenever it
