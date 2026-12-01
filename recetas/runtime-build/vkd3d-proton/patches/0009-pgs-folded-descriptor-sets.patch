@@ -1,0 +1,627 @@
+From e30820e1e50ccc25561ce231e57491a33a95222b Mon Sep 17 00:00:00 2001
+From: Lostreo <pgs@localhost>
+Date: Sun, 29 Nov 2026 21:35:31 +0100
+Subject: [PATCH] [vkd3d-proton] Lostreo: fold the CBV_SRV_UAV heap sets into
+ one set when the device binds too few descriptor sets
+
+Without mutable descriptors nor descriptor buffers, the descriptor heaps
+take one descriptor set per descriptor type: the sampler heap, CBV, SRV
+and UAV of buffers and of images, and raw SSBO. With the set of static
+samplers of a root signature that is 7 or 8 sets. The Mali-G68 r32p1 of
+the Galaxy A25, A26, A33 and A53 binds 4 (maxBoundDescriptorSets), and
+creating a pipeline layout with 5 or more crashes inside the driver
+(SIGSEGV in vkCreatePipelineLayout; measured on a Galaxy A25). The driver
+of Qualcomm of the Adreno 618 binds 4 too.
+
+When the heap sets and the static samplers' set do not fit, fold the
+CBV_SRV_UAV sets into one set with a binding per descriptor type. Each
+info keeps its set in the heap, so writes and copies are unchanged: in a
+shader-visible heap all of them point to the folded set, at a binding
+number of their own; CPU-only heaps keep a set per info, with its binding
+at that same number. Shaders get the new set and binding through the
+bindings of the root signature, as always; dxil-spirv needs nothing.
+Pipeline layouts then take 2 sets for the heaps, and at most 4 with the
+static samplers and the root descriptors.
+
+Only the last binding of a set may have a variable descriptor count, so
+the bindings of the folded set have a fixed size: the largest within the
+update-after-bind limits the driver announces for a set and a stage (on
+the r32p1, 500000 per stage over 5 bindings, 99986). That is also the
+largest shader-visible CBV_SRV_UAV heap: a larger one fails to be created
+(E_INVALIDARG), as above the D3D12 limit. CPU-only heaps keep the D3D12
+heap size.
+
+For diagnostics, VKD3D_PGS_MAX_DESCRIPTOR_SETS and
+VKD3D_PGS_MAX_SET_DESCRIPTORS lower maxBoundDescriptorSets and the
+update-after-bind descriptor limits, to try this path on a driver that
+binds more sets. Unset, they change nothing.
+
+Devices with mutable descriptors or descriptor buffers, and those that
+bind enough sets, are unchanged.
+
+Lostreo task #531 (VB36).
+---
+ libs/vkd3d/command.c       |   6 +-
+ libs/vkd3d/device.c        |  44 ++++++++
+ libs/vkd3d/resource.c      |  27 ++++-
+ libs/vkd3d/state.c         | 220 ++++++++++++++++++++++++++++++++++---
+ libs/vkd3d/vkd3d_private.h |  14 +++
+ libs/vkd3d/workgraphs.c    |   5 +-
+ 6 files changed, 293 insertions(+), 23 deletions(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 1ae7f0f..9d3ace9 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -7797,10 +7797,12 @@ static void d3d12_command_list_update_descriptor_heaps(struct d3d12_command_list
+         {
+             unsigned int heap_index = vkd3d_bitmask_iter64(&bindings->descriptor_heap_dirty_mask);
+ 
+-            if (list->descriptor_heap.sets.vk_sets[heap_index])
++            /* Lostreo: with folded sets, several infos share a set: bind it once, at its number. */
++            if (list->descriptor_heap.sets.vk_sets[heap_index] &&
++                    (bindless_state->pgs_bind_mask & (1u << heap_index)))
+             {
+                 VK_CALL(vkCmdBindDescriptorSets(list->cmd.vk_command_buffer, vk_bind_point,
+-                        layout, heap_index, 1,
++                        layout, bindless_state->set_info[heap_index].pgs_vk_set, 1,
+                         &list->descriptor_heap.sets.vk_sets[heap_index], 0, NULL));
+             }
+         }
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index b978597..53afaee 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1805,6 +1805,46 @@ static bool d3d12_device_is_steam_deck(const struct d3d12_device *device)
+              device->device_info.properties2.properties.deviceID == 0x1435);
+ }
+ 
++/* Lostreo (diagnostic): lower what the driver announces, to try on a driver that binds more descriptor sets the
++ * path of one that binds fewer (VKD3D_PGS_MAX_DESCRIPTOR_SETS), with its update-after-bind descriptor limits
++ * (VKD3D_PGS_MAX_SET_DESCRIPTORS). Unset, nothing changes; a value never raises a limit. */
++static uint32_t vkd3d_pgs_env_limit(const char *name)
++{
++    char env[32];
++
++    if (!vkd3d_get_env_var(name, env, sizeof(env)))
++        return 0;
++    return strtoul(env, NULL, 0);
++}
++
++static void vkd3d_physical_device_info_apply_pgs_limits(struct vkd3d_physical_device_info *info)
++{
++    VkPhysicalDeviceLimits *limits = &info->properties2.properties.limits;
++    VkPhysicalDeviceVulkan12Properties *props12 = &info->vulkan_1_2_properties;
++    uint32_t value;
++
++    if ((value = vkd3d_pgs_env_limit("VKD3D_PGS_MAX_DESCRIPTOR_SETS")) && value < limits->maxBoundDescriptorSets)
++    {
++        INFO("Lostreo: VKD3D_PGS_MAX_DESCRIPTOR_SETS, maxBoundDescriptorSets %u -> %u (diagnostic).\n",
++                limits->maxBoundDescriptorSets, value);
++        limits->maxBoundDescriptorSets = value;
++    }
++
++    if ((value = vkd3d_pgs_env_limit("VKD3D_PGS_MAX_SET_DESCRIPTORS")))
++    {
++        INFO("Lostreo: VKD3D_PGS_MAX_SET_DESCRIPTORS, update-after-bind descriptor limits at most %u (diagnostic).\n", value);
++        props12->maxDescriptorSetUpdateAfterBindSampledImages = min(props12->maxDescriptorSetUpdateAfterBindSampledImages, value);
++        props12->maxDescriptorSetUpdateAfterBindStorageImages = min(props12->maxDescriptorSetUpdateAfterBindStorageImages, value);
++        props12->maxDescriptorSetUpdateAfterBindStorageBuffers = min(props12->maxDescriptorSetUpdateAfterBindStorageBuffers, value);
++        props12->maxPerStageDescriptorUpdateAfterBindSampledImages = min(props12->maxPerStageDescriptorUpdateAfterBindSampledImages, value);
++        props12->maxPerStageDescriptorUpdateAfterBindStorageImages = min(props12->maxPerStageDescriptorUpdateAfterBindStorageImages, value);
++        props12->maxPerStageDescriptorUpdateAfterBindStorageBuffers = min(props12->maxPerStageDescriptorUpdateAfterBindStorageBuffers, value);
++        props12->maxPerStageUpdateAfterBindResources = min(props12->maxPerStageUpdateAfterBindResources, value);
++        props12->maxDescriptorSetUpdateAfterBindUniformBuffers = min(props12->maxDescriptorSetUpdateAfterBindUniformBuffers, value);
++        props12->maxPerStageDescriptorUpdateAfterBindUniformBuffers = min(props12->maxPerStageDescriptorUpdateAfterBindUniformBuffers, value);
++    }
++}
++
+ static void vkd3d_physical_device_info_apply_workarounds(struct vkd3d_physical_device_info *info,
+         struct d3d12_device *device)
+ {
+@@ -4006,6 +4046,7 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
+ 
+     vkd3d_physical_device_info_init(&device->device_info, device);
+     vkd3d_physical_device_info_apply_workarounds(&device->device_info, device);
++    vkd3d_physical_device_info_apply_pgs_limits(&device->device_info);
+ 
+     if (FAILED(hr = vkd3d_init_device_caps(device, create_info, &device->device_info)))
+     {
+@@ -9327,6 +9368,9 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+     switch (heap_type)
+     {
+         case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
++            /* Lostreo: with the heap sets folded into one, each descriptor type has a binding of fixed size. */
++            if (device->bindless_state.flags & VKD3D_BINDLESS_PGS_FOLDED_SETS)
++                return device->bindless_state.pgs_view_heap_size;
+             return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 0fa8fb1..0e5b49c 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -8383,8 +8383,16 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_pool(struct d3d12_descrip
+     unsigned int i, pool_count = 0, ssbo_count = 0;
+     VkDescriptorPoolCreateInfo vk_pool_info;
+     VkDescriptorPoolSize *ssbo_pool = NULL;
++    uint32_t descriptor_count;
+     VkResult vr;
+ 
++    /* Lostreo: the bindings of a folded set have a fixed size (VKD3D_BINDLESS_PGS_FOLDED_SETS). */
++    descriptor_count = descriptor_heap->desc.NumDescriptors;
++    if ((device->bindless_state.flags & VKD3D_BINDLESS_PGS_FOLDED_SETS) &&
++            descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
++            (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
++        descriptor_count = device->bindless_state.pgs_view_heap_size;
++
+     for (i = 0; i < device->bindless_state.set_count; i++)
+     {
+         const struct vkd3d_bindless_set_info *set_info = &device->bindless_state.set_info[i];
+@@ -8393,7 +8401,7 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_pool(struct d3d12_descrip
+         {
+             VkDescriptorPoolSize *vk_pool_size = &vk_pool_sizes[pool_count++];
+             vk_pool_size->type = set_info->vk_descriptor_type;
+-            vk_pool_size->descriptorCount = descriptor_heap->desc.NumDescriptors;
++            vk_pool_size->descriptorCount = descriptor_count;
+ 
+             if (vkd3d_descriptor_debug_active_descriptor_qa_checks() &&
+                     descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+@@ -8903,7 +8911,9 @@ static void d3d12_descriptor_heap_add_null_descriptor_template_descriptors(
+ static HRESULT d3d12_descriptor_heap_init(struct d3d12_descriptor_heap *descriptor_heap,
+         struct d3d12_device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc)
+ {
++    VkDescriptorSet folded_set = VK_NULL_HANDLE;
+     uint32_t fast_bank_pointer_index = 0;
++    bool folds;
+     unsigned int i;
+     HRESULT hr;
+ 
+@@ -8928,6 +8938,11 @@ static HRESULT d3d12_descriptor_heap_init(struct d3d12_descriptor_heap *descript
+             goto fail;
+     }
+ 
++    /* Lostreo: in a shader visible heap, the folded CBV_SRV_UAV infos share one set (VKD3D_BINDLESS_PGS_FOLDED_SETS). */
++    folds = (device->bindless_state.flags & VKD3D_BINDLESS_PGS_FOLDED_SETS) &&
++            desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
++            (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
++
+     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+             desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+     {
+@@ -8939,9 +8954,17 @@ static HRESULT d3d12_descriptor_heap_init(struct d3d12_descriptor_heap *descript
+             {
+                 if (!d3d12_device_uses_descriptor_buffers(device))
+                 {
+-                    if (FAILED(hr = d3d12_descriptor_heap_create_descriptor_set(descriptor_heap,
++                    if (folded_set)
++                    {
++                        descriptor_heap->sets[set_info->set_index].vk_descriptor_set = folded_set;
++                        d3d12_descriptor_heap_zero_initialize(descriptor_heap, set_info->vk_init_null_descriptor_type,
++                                folded_set, set_info->binding_index, desc->NumDescriptors);
++                    }
++                    else if (FAILED(hr = d3d12_descriptor_heap_create_descriptor_set(descriptor_heap,
+                             set_info, &descriptor_heap->sets[set_info->set_index].vk_descriptor_set)))
+                         goto fail;
++                    else if (folds)
++                        folded_set = descriptor_heap->sets[set_info->set_index].vk_descriptor_set;
+                 }
+ 
+                 d3d12_descriptor_heap_get_host_mapping(descriptor_heap, set_info, set_info->set_index);
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 0823fe2..63c5546 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -1463,8 +1463,10 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
+             return hr;
+     }
+ 
++    /* Lostreo: with folded sets, the CBV_SRV_UAV infos share a set (VKD3D_BINDLESS_PGS_FOLDED_SETS). */
+     for (i = 0; i < bindless_state->set_count; i++)
+-        root_signature->set_layouts[context.vk_set++] = bindless_state->set_info[i].vk_set_layout;
++        if (bindless_state->pgs_bind_mask & (1u << i))
++            root_signature->set_layouts[context.vk_set++] = bindless_state->set_info[i].vk_set_layout;
+ 
+     if (FAILED(hr = d3d12_root_signature_init_static_samplers(root_signature, desc,
+                 &context, &root_signature->vk_sampler_descriptor_layout)))
+@@ -6709,8 +6711,10 @@ static uint32_t d3d12_max_host_descriptor_count_from_heap_type(struct d3d12_devi
+              * count above its layout's binding, and the driver wrote past the set when the heap was filled. Those
+              * drivers create, allocate and fill sets of the D3D12 heap size fine, which is what shader-visible
+              * heaps already use; do the same for CPU-only heaps. */
++            /* Lostreo: with folded sets (VKD3D_BINDLESS_PGS_FOLDED_SETS) a shader visible heap is smaller than
++             * that, and CPU-only heaps keep the D3D12 heap size all the same. */
+             return max(min(cbv_count, min(srv_count, uav_count)),
+-                    d3d12_max_descriptor_count_from_heap_type(device, heap_type));
++                    max(d3d12_max_descriptor_count_from_heap_type(device, heap_type), VKD3D_MIN_VIEW_DESCRIPTOR_COUNT));
+         }
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
+@@ -6888,8 +6892,10 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+     VkDescriptorSetLayoutCreateInfo vk_set_layout_info;
+     VkMutableDescriptorTypeCreateInfoEXT mutable_info;
+     VkDescriptorSetLayoutBinding *vk_binding;
++    uint32_t extra_count;
+     VkDeviceSize desc_offset;
+     unsigned int i;
++    bool folded;
+     VkResult vr;
+ 
+     set_info->vk_descriptor_type = vk_descriptor_type;
+@@ -6898,17 +6904,50 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+             ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+             : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+     set_info->flags = flags;
+-    set_info->binding_index = vkd3d_popcount(flags & VKD3D_BINDLESS_SET_EXTRA_MASK);
++    extra_count = vkd3d_popcount(flags & VKD3D_BINDLESS_SET_EXTRA_MASK);
++    set_info->binding_index = extra_count;
+ 
+     bindless_state->vk_descriptor_buffer_indices[bindless_state->set_count] =
+             set_info->heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ? 0 : 1;
+ 
++    /* Lostreo: with folded sets, the CBV_SRV_UAV infos are bindings of one set, each with its own number (the
++     * extra bindings, which only the first one has, at 0 as always), and the infos keep their set in the heap.
++     * CPU-only heaps keep a set per info, with its binding at the same number, so writes and copies stay as
++     * they are. */
++    folded = (bindless_state->flags & VKD3D_BINDLESS_PGS_FOLDED_SETS) &&
++            set_info->heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++    if (folded)
++    {
++        if (extra_count && bindless_state->pgs_next_binding)
++            ERR("Lostreo: extra bindings after the first folded binding.\n");
++        set_info->binding_index = bindless_state->pgs_next_binding + extra_count;
++        bindless_state->pgs_next_binding = set_info->binding_index + 1;
++    }
++
++    set_info->pgs_vk_set = bindless_state->pgs_vk_set_count;
++    if (folded && bindless_state->cbv_srv_uav_count)
++    {
++        for (i = 0; i < bindless_state->set_count; i++)
++        {
++            if (bindless_state->set_info[i].heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++            {
++                set_info->pgs_vk_set = bindless_state->set_info[i].pgs_vk_set;
++                break;
++            }
++        }
++    }
++    else
++    {
++        bindless_state->pgs_bind_mask |= 1u << bindless_state->set_count;
++        bindless_state->pgs_vk_set_count++;
++    }
++
+     if (set_info->heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+         set_info->set_index = bindless_state->cbv_srv_uav_count++;
+     else
+         set_info->set_index = 0;
+ 
+-    for (i = 0; i < set_info->binding_index; i++)
++    for (i = 0; i < extra_count; i++)
+     {
+         /* all extra bindings are storage buffers right now */
+         vk_binding_info[i].binding = i;
+@@ -6925,7 +6964,7 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+          * To improve potential false sharing if different threads poke at adjacent descriptors,
+          * align to 64 byte. Should also improve write-combined performance. */
+         if (d3d12_device_use_embedded_mutable_descriptors(device) &&
+-                set_info->binding_index == 1 &&
++                extra_count == 1 &&
+                 device->device_info.descriptor_buffer_properties.robustStorageBufferDescriptorSize < 64)
+         {
+             vk_binding_info[i].descriptorCount =
+@@ -6940,7 +6979,7 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+         vk_binding_flags[i] = 0;
+     }
+ 
+-    vk_binding = &vk_binding_info[set_info->binding_index];
++    vk_binding = &vk_binding_info[extra_count];
+     vk_binding->binding = set_info->binding_index;
+     vk_binding->descriptorType = set_info->vk_descriptor_type;
+     vk_binding->descriptorCount = d3d12_max_descriptor_count_from_heap_type(device, set_info->heap_type);
+@@ -6950,12 +6989,12 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+     if (d3d12_device_uses_descriptor_buffers(device))
+     {
+         /* All update-after-bind features are implied when using descriptor buffers. */
+-        vk_binding_flags[set_info->binding_index] = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
++        vk_binding_flags[extra_count] = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+         vk_set_layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+     }
+     else
+     {
+-         vk_binding_flags[set_info->binding_index] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++         vk_binding_flags[extra_count] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                 VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                 VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                 VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+@@ -6964,12 +7003,12 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+ 
+     vk_binding_flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+     vk_binding_flags_info.pNext = NULL;
+-    vk_binding_flags_info.bindingCount = set_info->binding_index + 1;
++    vk_binding_flags_info.bindingCount = extra_count + 1;
+     vk_binding_flags_info.pBindingFlags = vk_binding_flags;
+ 
+     vk_set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+     vk_set_layout_info.pNext = &vk_binding_flags_info;
+-    vk_set_layout_info.bindingCount = set_info->binding_index + 1;
++    vk_set_layout_info.bindingCount = extra_count + 1;
+     vk_set_layout_info.pBindings = vk_binding_info;
+ 
+     if (vk_descriptor_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+@@ -6979,15 +7018,21 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+         mutable_info.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+         mutable_info.pNext = NULL;
+         mutable_info.pMutableDescriptorTypeLists = mutable_descriptor_list;
+-        mutable_info.mutableDescriptorTypeListCount = set_info->binding_index + 1;
++        mutable_info.mutableDescriptorTypeListCount = extra_count + 1;
+ 
+         memset(mutable_descriptor_list, 0, sizeof(mutable_descriptor_list));
+-        mutable_descriptor_list[set_info->binding_index].descriptorTypeCount =
++        mutable_descriptor_list[extra_count].descriptorTypeCount =
+                 vkd3d_bindless_build_mutable_type_list(mutable_descriptor_types, device->bindless_state.flags, flags);
+-        mutable_descriptor_list[set_info->binding_index].pDescriptorTypes = mutable_descriptor_types;
++        mutable_descriptor_list[extra_count].pDescriptorTypes = mutable_descriptor_types;
+     }
+ 
+-    if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
++    if (folded)
++    {
++        /* Lostreo: created with the other CBV_SRV_UAV infos, in vkd3d_bindless_state_pgs_create_folded_layout(). */
++        set_info->vk_set_layout = VK_NULL_HANDLE;
++        vr = VK_SUCCESS;
++    }
++    else if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
+             &vk_set_layout_info, NULL, &set_info->vk_set_layout))) < 0)
+         ERR("Failed to create descriptor set layout, vr %d.\n", vr);
+ 
+@@ -7030,7 +7075,7 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
+         {
+             /* If we have mutable descriptor extension, we will allocate these descriptors with
+              * HOST_BIT and not UPDATE_AFTER_BIND, since that is enough to get threading guarantees. */
+-            vk_binding_flags[set_info->binding_index] = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
++            vk_binding_flags[extra_count] = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+             vk_set_layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT;
+         }
+ 
+@@ -7455,6 +7500,134 @@ static void vkd3d_bindless_state_init_null_descriptor_payloads(struct vkd3d_bind
+     }
+ }
+ 
++/* Lostreo (VB36 of #531): without mutable descriptors nor descriptor buffers, the heaps take a descriptor set per
++ * descriptor type: the sampler heap, CBV, SRV and UAV of buffers and of images, and raw SSBO. With the set of
++ * static samplers, more than the driver may bind: the Mali r32p1 of the Galaxy A binds 4, and creating a pipeline
++ * layout with 5 or more crashes inside the driver. Then fold the CBV_SRV_UAV sets into one, a binding per type. */
++static bool vkd3d_bindless_state_pgs_should_fold(const struct vkd3d_bindless_state *bindless_state,
++        struct d3d12_device *device)
++{
++    uint32_t max_sets = device->device_info.properties2.properties.limits.maxBoundDescriptorSets;
++    uint32_t heap_sets;
++
++    if (d3d12_device_uses_descriptor_buffers(device) || (bindless_state->flags & VKD3D_BINDLESS_MUTABLE_TYPE))
++        return false;
++
++    heap_sets = 6 + !!(bindless_state->flags & VKD3D_BINDLESS_RAW_SSBO);
++    return heap_sets + 1 > max_sets;
++}
++
++static uint32_t vkd3d_pgs_share(uint32_t limit, uint32_t reserved, uint32_t bindings)
++{
++    return limit > reserved ? (limit - reserved) / bindings : 0;
++}
++
++/* The bindings of a folded set have a fixed size, the largest within what the driver announces for a set and a
++ * stage; it is the most a shader visible CBV_SRV_UAV heap can hold. 64 descriptors are left for root signatures. */
++static uint32_t vkd3d_bindless_state_pgs_view_heap_size(const struct vkd3d_bindless_state *bindless_state,
++        struct d3d12_device *device, uint32_t extra_bindings)
++{
++    const VkPhysicalDeviceVulkan12Properties *props = &device->device_info.vulkan_1_2_properties;
++    bool cbv_as_ssbo = !!(bindless_state->flags & VKD3D_BINDLESS_CBV_AS_SSBO);
++    bool raw_ssbo = !!(bindless_state->flags & VKD3D_BINDLESS_RAW_SSBO);
++    uint32_t ssbo_bindings = cbv_as_ssbo + raw_ssbo;
++    uint32_t extra = vkd3d_popcount(extra_bindings);
++    uint32_t count = VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
++
++    /* SRV buffers and images (uniform texel buffers and sampled images) count as sampled images, and UAV buffers
++     * and images (storage texel buffers and storage images) as storage images. */
++    count = min(count, vkd3d_pgs_share(props->maxDescriptorSetUpdateAfterBindSampledImages, 0, 2));
++    count = min(count, vkd3d_pgs_share(props->maxPerStageDescriptorUpdateAfterBindSampledImages, 0, 2));
++    count = min(count, vkd3d_pgs_share(props->maxDescriptorSetUpdateAfterBindStorageImages, 0, 2));
++    count = min(count, vkd3d_pgs_share(props->maxPerStageDescriptorUpdateAfterBindStorageImages, 0, 2));
++    if (ssbo_bindings)
++    {
++        count = min(count, vkd3d_pgs_share(props->maxDescriptorSetUpdateAfterBindStorageBuffers, extra, ssbo_bindings));
++        count = min(count, vkd3d_pgs_share(props->maxPerStageDescriptorUpdateAfterBindStorageBuffers,
++                extra, ssbo_bindings));
++    }
++    if (!cbv_as_ssbo)
++    {
++        count = min(count, props->maxDescriptorSetUpdateAfterBindUniformBuffers);
++        count = min(count, props->maxPerStageDescriptorUpdateAfterBindUniformBuffers);
++    }
++    count = min(count, vkd3d_pgs_share(props->maxPerStageUpdateAfterBindResources, extra + 64, 5 + raw_ssbo));
++    return count;
++}
++
++static HRESULT vkd3d_bindless_state_pgs_create_folded_layout(struct vkd3d_bindless_state *bindless_state,
++        struct d3d12_device *device)
++{
++    VkDescriptorSetLayoutBinding vk_bindings[VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS + VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
++    VkDescriptorBindingFlags vk_binding_flags[ARRAY_SIZE(vk_bindings)];
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkDescriptorSetLayoutBindingFlagsCreateInfo vk_binding_flags_info;
++    VkDescriptorSetLayoutCreateInfo vk_set_layout_info;
++    uint32_t count = 0, views = 0, extra, i, j;
++    VkResult vr;
++
++    for (i = 0; i < bindless_state->set_count; i++)
++    {
++        const struct vkd3d_bindless_set_info *set_info = &bindless_state->set_info[i];
++
++        if (set_info->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++            continue;
++
++        extra = vkd3d_popcount(set_info->flags & VKD3D_BINDLESS_SET_EXTRA_MASK);
++        for (j = 0; j < extra; j++, count++)
++        {
++            vk_bindings[count].binding = j;
++            vk_bindings[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++            vk_bindings[count].descriptorCount = 1;
++            vk_bindings[count].stageFlags = VK_SHADER_STAGE_ALL;
++            vk_bindings[count].pImmutableSamplers = NULL;
++            vk_binding_flags[count] = 0;
++        }
++
++        vk_bindings[count].binding = set_info->binding_index;
++        vk_bindings[count].descriptorType = set_info->vk_descriptor_type;
++        vk_bindings[count].descriptorCount = bindless_state->pgs_view_heap_size;
++        vk_bindings[count].stageFlags = VK_SHADER_STAGE_ALL;
++        vk_bindings[count].pImmutableSamplers = NULL;
++        vk_binding_flags[count] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
++                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
++        count++;
++        views++;
++    }
++
++    vk_binding_flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
++    vk_binding_flags_info.pNext = NULL;
++    vk_binding_flags_info.bindingCount = count;
++    vk_binding_flags_info.pBindingFlags = vk_binding_flags;
++
++    vk_set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++    vk_set_layout_info.pNext = &vk_binding_flags_info;
++    vk_set_layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
++    vk_set_layout_info.bindingCount = count;
++    vk_set_layout_info.pBindings = vk_bindings;
++
++    if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
++            &vk_set_layout_info, NULL, &bindless_state->pgs_folded_layout))) < 0)
++    {
++        ERR("Lostreo: failed to create the folded descriptor set layout, vr %d.\n", vr);
++        return hresult_from_vk_result(vr);
++    }
++
++    for (i = 0; i < bindless_state->set_count; i++)
++        if (bindless_state->set_info[i].heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++            bindless_state->set_info[i].vk_set_layout = bindless_state->pgs_folded_layout;
++
++    INFO("Lostreo: the device binds %u descriptor sets; the %u CBV_SRV_UAV heap sets are folded into one, with %u "
++            "bindings of %u descriptors (CBV as %s): heaps take %u sets, and a shader visible CBV_SRV_UAV heap holds %u "
++            "descriptors.\n",
++            device->device_info.properties2.properties.limits.maxBoundDescriptorSets, views, count,
++            bindless_state->pgs_view_heap_size,
++            (bindless_state->flags & VKD3D_BINDLESS_CBV_AS_SSBO) ? "storage buffers" : "uniform buffers",
++            bindless_state->pgs_vk_set_count, bindless_state->pgs_view_heap_size);
++    return S_OK;
++}
++
+ HRESULT vkd3d_bindless_state_init(struct vkd3d_bindless_state *bindless_state,
+         struct d3d12_device *device)
+ {
+@@ -7503,6 +7676,12 @@ HRESULT vkd3d_bindless_state_init(struct vkd3d_bindless_state *bindless_state,
+                 VKD3D_BINDLESS_SET_EXTRA_FEEDBACK_CONTROL_INFO_BUFFER;
+     }
+ 
++    if (vkd3d_bindless_state_pgs_should_fold(bindless_state, device))
++    {
++        bindless_state->flags |= VKD3D_BINDLESS_PGS_FOLDED_SETS;
++        bindless_state->pgs_view_heap_size = vkd3d_bindless_state_pgs_view_heap_size(bindless_state, device, extra_bindings);
++    }
++
+     if (FAILED(hr = vkd3d_bindless_state_add_binding(bindless_state, device,
+             VKD3D_BINDLESS_SET_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER)))
+         goto fail;
+@@ -7594,6 +7773,10 @@ HRESULT vkd3d_bindless_state_init(struct vkd3d_bindless_state *bindless_state,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)))
+                 goto fail;
+         }
++
++        if ((bindless_state->flags & VKD3D_BINDLESS_PGS_FOLDED_SETS) &&
++                FAILED(hr = vkd3d_bindless_state_pgs_create_folded_layout(bindless_state, device)))
++            goto fail;
+     }
+ 
+     if (d3d12_device_uses_descriptor_buffers(device))
+@@ -7627,9 +7810,12 @@ void vkd3d_bindless_state_cleanup(struct vkd3d_bindless_state *bindless_state,
+ 
+     for (i = 0; i < bindless_state->set_count; i++)
+     {
+-        VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, bindless_state->set_info[i].vk_set_layout, NULL));
++        /* Lostreo: the folded layout is shared by the CBV_SRV_UAV infos, and destroyed once below. */
++        if (bindless_state->set_info[i].vk_set_layout != bindless_state->pgs_folded_layout)
++            VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, bindless_state->set_info[i].vk_set_layout, NULL));
+         VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, bindless_state->set_info[i].vk_host_set_layout, NULL));
+     }
++    VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, bindless_state->pgs_folded_layout, NULL));
+ }
+ 
+ static inline uint32_t vkd3d_bindless_state_get_extra_binding_index(uint32_t extra_flag, uint32_t set_flags)
+@@ -7648,7 +7834,7 @@ bool vkd3d_bindless_state_find_binding(const struct vkd3d_bindless_state *bindle
+ 
+         if ((set_info->flags & flags) == flags)
+         {
+-            binding->set = i;
++            binding->set = set_info->pgs_vk_set;
+             binding->binding = set_info->binding_index;
+ 
+             if (flags & VKD3D_BINDLESS_SET_EXTRA_MASK)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 2234fd3..c9f1c20 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4273,6 +4273,9 @@ enum vkd3d_bindless_flags
+     VKD3D_BINDLESS_MUTABLE_EMBEDDED                 = (1u << 9),
+     VKD3D_BINDLESS_MUTABLE_EMBEDDED_PACKED_METADATA = (1u << 10),
+     VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED     = (1u << 11),
++    /* Lostreo: the CBV_SRV_UAV heap sets folded into one set with a binding per descriptor type,
++     * for drivers that bind fewer descriptor sets than the heaps need (Mali r32p1: 4). */
++    VKD3D_BINDLESS_PGS_FOLDED_SETS                  = (1u << 12),
+ };
+ 
+ #define VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS 8
+@@ -4314,6 +4317,8 @@ struct vkd3d_bindless_set_info
+     uint32_t flags; /* vkd3d_bindless_set_flag */
+     uint32_t set_index;
+     uint32_t binding_index;
++    /* Lostreo: the set number in pipeline layouts. Without VKD3D_BINDLESS_PGS_FOLDED_SETS, the index of this info. */
++    uint32_t pgs_vk_set;
+ 
+     /* For VK_EXT_descriptor_buffer (or VK_VALVE_descriptor_set_host_mapping). */
+     size_t host_mapping_offset;
+@@ -4336,6 +4341,15 @@ struct vkd3d_bindless_state
+     unsigned int set_count;
+     unsigned int cbv_srv_uav_count;
+ 
++    /* Lostreo: descriptor sets the heaps take in pipeline layouts (set_count unless folded), the infos that
++     * start one (the ones to bind), the next binding of the folded set, its layout, and the size of a
++     * shader visible CBV_SRV_UAV heap when folded. */
++    unsigned int pgs_vk_set_count;
++    uint32_t pgs_bind_mask;
++    uint32_t pgs_next_binding;
++    uint32_t pgs_view_heap_size;
++    VkDescriptorSetLayout pgs_folded_layout;
++
+     /* NULL descriptor payloads are not necessarily all zero.
+      * Access the array with vkd3d_bindless_state_get_null_descriptor_payload(). */
+     DECLSPEC_ALIGN(16) uint8_t null_descriptor_payloads[6][VKD3D_MAX_DESCRIPTOR_SIZE];
+diff --git a/libs/vkd3d/workgraphs.c b/libs/vkd3d/workgraphs.c
+index df0e1e5..b5563b4 100644
+--- a/libs/vkd3d/workgraphs.c
++++ b/libs/vkd3d/workgraphs.c
+@@ -2595,10 +2595,11 @@ static void d3d12_command_list_workgraph_bind_resources(struct d3d12_command_lis
+     {
+         for (i = 0; i < bindless_state->set_count; i++)
+         {
+-            if (list->descriptor_heap.sets.vk_sets[i])
++            /* Lostreo: with folded sets, several infos share a set: bind it once, at its number. */
++            if (list->descriptor_heap.sets.vk_sets[i] && (bindless_state->pgs_bind_mask & (1u << i)))
+             {
+                 VK_CALL(vkCmdBindDescriptorSets(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+-                        module->vk_pipeline_layout, i, 1,
++                        module->vk_pipeline_layout, bindless_state->set_info[i].pgs_vk_set, 1,
+                         &list->descriptor_heap.sets.vk_sets[i], 0, NULL));
+             }
+         }
+-- 
+2.52.0.windows.1
+

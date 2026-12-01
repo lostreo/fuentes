@@ -6,8 +6,9 @@
 #                         y sin robustBufferAccess2/robustImageAccess2, 0005 avisa con menos de un millon de descriptores
 #                         y 0006 crea el dispositivo sin ninguna extension del divisor; 0007 (#282) da a los montones de
 #                         solo CPU el tamano de los de los shaders; 0008 (#303) no marca el monton de descriptor buffers al
-#                         partir una lista de comandos que usa conjuntos (en la union, ese byte es el de vk_sets[3]). Ver
-#                         README.md.
+#                         partir una lista de comandos que usa conjuntos (en la union, ese byte es el de vk_sets[3]); 0009
+#                         (#531, VB36) funde los conjuntos de los montones de CBV, SRV y UAV en uno cuando el driver ata
+#                         menos de los que necesitan (el r32p1, 4). Ver README.md.
 #   /patches/dxil-spirv/*.patch  los nuestros de dxil-spirv, que es un submodulo: se aplican dentro de el (#300). 0001 no
 #                         enciende el arreglo para Nvidia de dxbc-spirv, que pasaba por 64 bits cada entero sin signo
 #                         convertido a float y dejaba sin pipeline a los shaders de DXBC sin shaderInt64. Ver README.md.
