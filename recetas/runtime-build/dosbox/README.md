@@ -89,6 +89,20 @@ script lista las dependencias dinámicas: tienen que estar todas en el rootfs.
 Una trampa del contenedor emulado: **GNU `tar` no puede crear ficheros**. Falla en cada uno con
 `Cannot open: Invalid argument`, así que el script extrae y empaqueta con el `tarfile` de Python.
 
+## Byte a byte (la #589)
+
+**Desde la [#589](../../docs/tareas/589-las-recetas-de-wine-dxvk-vkd3d-proton-y-dosbox-reproducibles.md) (2026-12-04), dos
+compilaciones dan el mismo `dosbox.tar.gz` byte a byte.** El binario ya salía igual (sin `__DATE__`, y la versión es la del commit de la
+etiqueta); lo que cambiaba era **el paquete**: el `tarfile` de Python guardaba la hora de instalar de cada fichero (en coma flotante, con
+cabeceras PAX) y la de empaquetar en la cabecera gzip, con su nombre. Ahora la receta exporta `SOURCE_DATE_EPOCH` con **la fecha del commit de
+la etiqueta de Staging** (sale del propio clon: hoy, 2025-06-17 09:01:32 UTC), antes de compilar SDL2, y empaqueta en orden, de root, con esa
+fecha para todo y sin nombre ni hora en la cabecera gzip (`gzip.GzipFile(filename='', mtime=0)`), con el mismo nivel de antes, 9.
+
+Medido el 2026-12-04 con la imagen de este `Dockerfile` (de la caché de Docker: las capas del apt de la última vez): dos compilaciones seguidas, **el mismo `dosbox.tar.gz`, `964ff391…`** (4.719.752 B; unos 40 y 33 minutos, emuladas). Frente al
+de los assets (`00612e9c…`, 4.727.650 B), **los 347 ficheros, iguales byte a byte**, `bin/dosbox` incluido; cambian las fechas del paquete
+(las de instalar, del 2026-09-23, frente a la de la etiqueta) y su cabecera gzip ([evidencia](../../docs/evidencia/r44-pc.md), sección 1).
+**Para el próximo**.
+
 ## Cómo se prueba a mano
 
 Con una sesión de display (`--ez test_x11 true`), el tar extraído en `files/` y

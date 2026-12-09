@@ -16,7 +16,7 @@ Dos clases, y el nombre dice cuál es cada uno:
 `values/` y `values-es/`: `ThirdPartyLicensesTest` lo comprueba (el `0018` entró sin contarlo y salió al
 juntar, `7ccecc66`).
 
-## Los de hoy (Wine 11.0): `0001` a `0018`, los dieciocho nuestros
+## Los de hoy (Wine 11.0): `0001` a `0019`, los diecinueve nuestros
 
 ### `0001-pgs-mfreadwrite-shareable-copy.patch` — nuestro, tarea #73
 
@@ -560,6 +560,32 @@ bundle (`a2c2beb4…`), y con él, `56ad6a4b…`, del mismo tamaño; la imagen c
 **Upstream**: igual en `master` (leído el 2026-11-19 en la réplica de GitHub). Está en el bundle `1d28472a…` desde la decimocuarta
 ronda, y ha pasado las tandas de los cuatro móviles (la condición que puso el usuario para mandarlo), pero **no se manda como
 código**: Wine no acepta código escrito con un LLM (`Developer-FAQ.md` de su wiki, y `Clean-Room-Guidelines.md`). Y el usuario decidió el 2026-11-20 no abrir tampoco un informe de fallo en bugs.winehq.org («si da lío quizá es mejor evitar»): no es obligatorio —la LGPL pide dar nuestro fuente con sus cambios, no mandarlos a Wine—.
+
+### `0019-pgs-winegstreamer-video-processor-uncompressed.patch` — nuestro, tareas #510 y #581
+
+**Qué arregla**: un vídeo de Media Foundation que la fuente da en I420 no se veía por el EVR: la topología no se resolvía
+(`MF_E_TOPO_CODEC_NOT_FOUND`). Siege of Avalon: Anthology (GOG) no ponía su vídeo de entrada (WMV3, 1920×1080) y, antes de su menú,
+sacaba un diálogo de su camino de error («Access violation at address 00BC3AB3»).
+
+**Por qué**: la fuente de Wine abre el ASF con `decodebin` y da el vídeo decodificado, en I420, que el mezclador del EVR no toma (el
+DXVA2 de Wine solo acepta ARGB, XRGB, YUY2 y NV12, `dlls/dxva2/main.c`). La topología pone entonces el procesador de vídeo de
+`winegstreamer` entre los dos y prueba sus 13 tipos de salida contra el EVR, que **los rechaza todos antes de mirar el formato**: en
+`mfplat`, un tipo sin `MF_MT_ALL_SAMPLES_INDEPENDENT` es comprimido (`IsCompressedFormat`), y `GetOutputAvailableType` del procesador
+solo pone el tipo, el subtipo y el tamaño. El conversor de color (`color_convert.c`) y los decodificadores de `winegstreamer` sí lo
+ponen. Sin nada más que probar, la topología busca un decodificador para I420, y no hay ninguno.
+
+**El cambio**: los tipos de salida de `GetOutputAvailableType` del procesador de vídeo, con `MF_MT_ALL_SAMPLES_INDEPENDENT` a 1, como
+los del conversor de color: vídeo sin comprimir.
+
+**Cómo se midió**: en la tablet Huawei, en la cuadragésima primera ronda, cambiando a mano la `winegstreamer.dll` (compilada sobre
+`pgs-wine-360-img`) en el runtime y en el prefijo: el vídeo de Siege of Avalon se ve entero, a 23–24 FPS, el EVR llega al final del
+fichero y, con el juego como Windows 7 (#510), no sale el diálogo
+([../../../docs/evidencia/r41-tablet.md](../../../docs/evidencia/r41-tablet.md), 2.2 y 2.4). Con el bundle, en la cuadragésima
+segunda ronda: [../../../docs/evidencia/r42-bundle.md](../../../docs/evidencia/r42-bundle.md).
+
+**Upstream**: en `master` (leído el 2026-12-02 en la réplica de GitHub) el procesador de vídeo ya no está en `winegstreamer`: pasó a
+`dlls/msvproc/` en junio de 2026, reescrito sobre libswscale, y su `GetOutputAvailableType` solo pone el tipo y el subtipo, sin
+`MF_MT_ALL_SAMPLES_INDEPENDENT`. Si el mezclador de `master` los sigue rechazando, sin comprobar. **No se manda como código** (arriba).
 
 ## Los que hubo
 

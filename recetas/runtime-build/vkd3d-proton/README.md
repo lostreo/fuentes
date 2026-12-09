@@ -24,8 +24,8 @@ Deja `<salida>/vkd3d.tar.gz`, que va a `apps/android-shell/app/src/main/assets/r
 de [HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), **se para si no apunta al commit
 `3b10bd7a`** —lo medido en los móviles es de ese árbol—, aplica [patches/](patches/) con `git am` y los de
 [patches/dxil-spirv/](patches/dxil-spirv/) con `git am` dentro de ese submódulo (en la raíz no se ven sus ficheros), compila con
-`package-release.sh` y empaqueta de forma determinista (orden, dueño, permisos y fechas fijos). El 2026-10-06, dos
-compilaciones sin parches dieron las mismas DLL (los mismos tamaños; byte a byte, sin comparar); con los cuatro parches, el
+`package-release.sh` y empaqueta de forma determinista (orden, dueño, permisos y fechas fijos); desde la #589, también las DLL (abajo,
+«Byte a byte»). El 2026-10-06, dos compilaciones sin parches dieron las mismas DLL (los mismos tamaños; byte a byte, sin comparar); con los cuatro parches, el
 paquete medía 5.041.533 B; con los seis (2026-10-12, #228), 5.041.937 B (sha256 `856ab3e4…`), y con los siete (2026-10-16,
 #282), 5.041.918 B (sha256 `578e1456…`); con el de dxil-spirv (2026-10-22, #300), 5.041.931 B (sha256 `68817743…`); y con
 el `0008` (2026-10-24, #303), 5.042.245 B (sha256 `3a84dcef…`). Con el `0009` (2026-11-29, `VB36` de la #531), 5.047.487 B
@@ -36,6 +36,23 @@ y en el APK, [r34-junta.md](../../docs/evidencia/r34-junta.md)).
 app, si no coincide con el del instalado, lo vuelve a extraer (`provisionVkd3dFromAssets`). El lanzador copia las DLL al
 prefijo si su contenido cambia (`cmp`), y `WINEDLLOVERRIDES` las pone como nativas (`d3d12,d3d12core=n,b`): sin ellas en el
 prefijo, caen a las de Wine, como antes.
+
+## Byte a byte (la #589)
+
+**Desde la [#589](../../docs/tareas/589-las-recetas-de-wine-dxvk-vkd3d-proton-y-dosbox-reproducibles.md) (2026-12-04), dos
+compilaciones dan el mismo `vkd3d.tar.gz` byte a byte.** Hasta entonces cambiaban, como en DXVK, la fecha de cada PE (el `ld` y el
+`strip` de mingw) y el hash del commit de los parches, que vkd3d-proton lleva en su código como una constante de 64 bits
+(`vkd3d_build = 0x<15 cifras>`, de `git describe --abbrev=15`, en `vkd3d_build.h`; y la usa su caché de *pipelines*): `git am` creaba los
+commits con la hora de aplicarlos. Ahora la receta exporta `SOURCE_DATE_EPOCH` con **la fecha del parche más nuevo** (de los de
+vkd3d-proton y del de dxil-spirv; todos llevan su `Date:`), hoy la del `0009`, 2026-11-29 20:35:31 UTC, y aplica los parches con
+`git am --committer-date-is-author-date`: el commit sale siempre el mismo (`4a740def5da56d2…` con los nueve de hoy).
+
+Medido el 2026-12-04 con la imagen `pgs-vkd3d-build` (la del paquete de los assets): dos compilaciones seguidas, **el mismo
+`vkd3d.tar.gz`, `a1a5f083…`** (5.047.514 B). Frente al de los assets (`3fdd2909…`): los textos de licencia, iguales; las dos `d3d12.dll`,
+solo con otras fechas; y las dos `d3d12core.dll`, con 57 y 64 bytes de su `.text` distintos, todos de esa constante (`c0e4110d5d7c865`,
+la del commit de entonces, frente a `4a740def5da56d2`), tal cual y corrida 4 bits ([evidencia](../../docs/evidencia/r44-pc.md),
+sección 1). **Para el próximo**; y como con cada vkd3d-proton nuevo hasta ahora, la constante es otra: la caché de *pipelines* de cada
+juego (`files/cache/vkd3d/`) se rehace una vez.
 
 ## Por qué vkd3d-proton
 

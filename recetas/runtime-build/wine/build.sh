@@ -41,8 +41,8 @@ if [ ! -f "wine-$WINE_VERSION.tar.xz" ]; then
     "https://dl.winehq.org/wine/source/$SERIES/wine-$WINE_VERSION.tar.xz"
 fi
 # #322: el sha256 del tarball esta apuntado en fuentes.sha256 de la receta (la imagen lo copia a /fuentes.sha256). Si esta,
-# se comprueba: el de la 11.0 se leyo del fichero con que se compilo, en la imagen pgs-wine-241-img. Sin probar en una
-# compilacion desde cero todavia (se escribio el 2026-10-29, sin volver a compilar Wine).
+# se comprueba: el de la 11.0 se leyo del fichero con que se compilo, en la imagen pgs-wine-241-img. Probado en una
+# compilacion desde cero en la #315 y en la #581 («wine-11.0.tar.xz: OK»).
 if [ -f /fuentes.sha256 ]; then
   (cd /tmp && sha256sum -c /fuentes.sha256) || { echo "ERROR: wine-$WINE_VERSION.tar.xz no es el de fuentes.sha256"; exit 1; }
 fi
@@ -133,6 +133,12 @@ tar xf "wine-$WINE_VERSION.tar.xz"
 #                  que espera sin hacer nada, perdia el WM_LBUTTONDOWN de una
 #                  pulsacion con movimiento tras 5 s sin entrada, y con el raton
 #                  en exclusivo el juego no veia el clic (Fallout 2, #360).
+#   0019-pgs-winegstreamer-video-processor-uncompressed  los tipos de salida
+#                  del procesador de video, sin comprimir
+#                  (MF_MT_ALL_SAMPLES_INDEPENDENT), como los del conversor de
+#                  color: sin el, el mezclador del EVR los rechazaba todos y un
+#                  video en I420 no resolvia su topologia,
+#                  MF_E_TOPO_CODEC_NOT_FOUND (Siege of Avalon, #510 y #581).
 for p in /patches/*.patch; do
   [ -f "$p" ] || continue
   echo "--> parche $(basename "$p")"
@@ -140,6 +146,24 @@ for p in /patches/*.patch; do
   sed 's/\r$//' "$p" | patch -d "wine-$WINE_VERSION" -p1 --forward --no-backup-if-mismatch \
     || { echo "ERROR: no aplica $p"; exit 1; }
 done
+
+# --- La fecha (#589) ---------------------------------------------------------
+# El ld y el strip de mingw ponen en la cabecera de cada PE (TimeDateStamp, y con
+# ella la suma CheckSum) la hora de enlazar, o la de SOURCE_DATE_EPOCH si esta; y
+# make install da a cada fichero la hora de instalar. Con la variable en los dos
+# (exportada: make y el strip de abajo la ven) y el paquete con esa fecha, dos
+# compilaciones del mismo commit dan el mismo Wine byte a byte. La da fecha.sh,
+# fuera del contenedor: la del ultimo cambio de la receta o de un parche. Esa
+# fecha es tambien la del wine.inf, por la que la app actualiza el prefijo de cada
+# movil (isWinePrefixStale): tiene que cambiar con cada Wine distinto, y por eso
+# no es una constante. Sin ella, la hora de ahora, como hasta la #589.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+  SOURCE_DATE_EPOCH=$(date +%s)
+  echo "AVISO: sin SOURCE_DATE_EPOCH (fecha.sh): la hora de ahora; dos compilaciones no saldran iguales"
+fi
+case "$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "ERROR: SOURCE_DATE_EPOCH no es un numero: $SOURCE_DATE_EPOCH"; exit 1 ;; esac
+export SOURCE_DATE_EPOCH
+echo "--> SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH ($(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%d %H:%M:%S') UTC)"
 
 mkdir -p build && cd build
 echo "--> configure"
@@ -216,6 +240,11 @@ if grep -rl "com.winlator" "$OUT/stage" >/dev/null 2>&1; then echo "SI (revisar)
 
 echo "--> empaquetando"
 cd "$OUT/stage$PREFIX/.."
-tar czf "$OUT/wine-$WINE_VERSION-playgamespace.tar.gz" wine
+# #589: ordenado, sin dueno ni hora en gzip, y con la fecha de SOURCE_DATE_EPOCH para lo instalado (lo que es posterior); los
+# textos de licencia, copiados con -p, conservan la del tarball. Hasta la #589, tar czf: la hora de instalar de cada fichero.
+tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" --clamp-mtime \
+    --owner=0 --group=0 --numeric-owner -cf - wine | gzip -n > "$OUT/wine-$WINE_VERSION-playgamespace.tar.gz"
+echo "    fecha del wine.inf: $(tar tvzf "$OUT/wine-$WINE_VERSION-playgamespace.tar.gz" wine/share/wine/wine.inf | awk '{print $4, $5}')"
+sha256sum "$OUT/wine-$WINE_VERSION-playgamespace.tar.gz"
 ls -la "$OUT/wine-$WINE_VERSION-playgamespace.tar.gz"
 echo "LISTO"

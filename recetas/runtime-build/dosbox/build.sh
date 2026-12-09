@@ -24,6 +24,16 @@ echo " Maquina        : $(uname -m), $(ldd --version | head -1)"
 echo "=============================================="
 cd /tmp
 
+# #589: la fecha de lo compilado y de los ficheros del paquete no es la de compilar, sino la del commit de la etiqueta de
+# Staging, que sale del propio clon: dos compilaciones, el mismo dosbox.tar.gz byte a byte. Hasta la #589, el paquete llevaba la
+# hora de instalar de cada fichero y la de empaquetar en la cabecera gzip. Exportada antes de SDL2: los dos compiladores la ven.
+if [ ! -d staging ]; then
+  echo "--> descargando DOSBox Staging"
+  git clone -q --depth 1 --branch "$STAGING_VERSION" https://github.com/dosbox-staging/dosbox-staging staging
+fi
+export SOURCE_DATE_EPOCH=$(git -C staging log -1 --format=%ct)
+echo "--> SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH ($(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%d %H:%M:%S') UTC), la de $STAGING_VERSION"
+
 # --- SDL2, estatica ----------------------------------------------------------------------------
 # Solo lo que hay en el movil: X11 (contra nuestro servidor X) y ALSA (contra el plugin
 # android_aserver, #66), las dos abiertas con dlopen. Sin OpenGL ni Vulkan: el rootfs no trae
@@ -110,7 +120,21 @@ mkdir -p "$OUT"
 # DXVK, con VERSION, bin/dosbox y share/. Va a apps/android-shell/app/src/main/assets/runtime/dosbox.tar.gz.
 echo "DOSBox Staging ${STAGING_VERSION#v}, SDL2 $SDL2_VERSION" > "$PREFIX/VERSION"
 TAR="$OUT/dosbox.tar.gz"
-python3 -c "import tarfile,sys; t=tarfile.open(sys.argv[1],'w:gz'); t.add(sys.argv[2],arcname='dosbox'); t.close()" "$TAR" "$PREFIX"
+# #589: en orden (tarfile lo anade asi desde Python 3.7), de root, con la fecha de SOURCE_DATE_EPOCH para lo que sea posterior (todo:
+# es de instalar) y sin nombre ni hora en la cabecera gzip; con el mismo nivel de antes, 9.
+python3 - "$TAR" "$PREFIX" <<'PY'
+import gzip, os, sys, tarfile
+sde = int(os.environ['SOURCE_DATE_EPOCH'])
+def fija(ti):
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = 'root'
+    ti.mtime = min(int(ti.mtime), sde)
+    return ti
+with open(sys.argv[1], 'wb') as f:
+    with gzip.GzipFile(filename='', mode='wb', fileobj=f, mtime=0, compresslevel=9) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as t:
+            t.add(sys.argv[2], arcname='dosbox', filter=fija)
+PY
 sha256sum "$TAR"
 ls -l "$TAR"
 echo "LISTO"

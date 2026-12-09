@@ -1,0 +1,15 @@
+--- a/dlls/winegstreamer/video_processor.c
++++ b/dlls/winegstreamer/video_processor.c
+@@ -437,6 +437,12 @@
+     if (FAILED(hr = IMFMediaType_SetGUID(media_type, &MF_MT_SUBTYPE, &subtype)))
+         goto done;
+     if (FAILED(hr = IMFMediaType_SetUINT64(media_type, &MF_MT_FRAME_SIZE, frame_size)))
++        goto done;
++    /* Lostreo (#510): uncompressed video, like the types of color_convert.c and the decoders. Without it,
++     * IsCompressedFormat says TRUE and the EVR mixer rejects every output type of this converter, so a source
++     * whose native type the EVR does not take (I420 from the WMV3 decoder of gst-libav) fails to resolve with
++     * MF_E_TOPO_CODEC_NOT_FOUND: Siege of Avalon: Anthology. */
++    if (FAILED(hr = IMFMediaType_SetUINT32(media_type, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)))
+         goto done;
+ 
+     IMFMediaType_AddRef((*type = media_type));

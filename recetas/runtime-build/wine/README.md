@@ -42,7 +42,7 @@ docker build -t pgs-wine-build runtime-build/wine
 ```
 
 ```bash
-docker run --name pgs-wine -e JOBS=8 pgs-wine-build
+docker run --name pgs-wine -e JOBS=8 -e SOURCE_DATE_EPOCH="$(sh runtime-build/wine/fecha.sh)" pgs-wine-build
 docker cp pgs-wine:/out/wine-11.0-playgamespace.tar.gz .
 docker rm pgs-wine
 ```
@@ -65,9 +65,41 @@ Variables que admite:
 | `WINE_VERSION` | `11.0` | Versión de Wine a compilar. Las estables (`11.0`, `11.0-rc1`…) se bajan de `source/11.0/`; las de desarrollo, de `source/11.x/` |
 | `PREFIX` | `/opt/wine` | Solo el ancla de las rutas relativas: Wine es reubicable (`init_paths` de `dlls/ntdll/unix/loader.c`) y la app lo extrae en `files/runtime/rootfs/opt/wine` de su paquete. Hasta `T12` de la #72 era la ruta del paquete de debug |
 | `JOBS` | `nproc` | Paralelismo de `make` |
+| `SOURCE_DATE_EPOCH` | la hora de ahora, con un aviso | La fecha de cada PE y de los ficheros del paquete, y con ella la del `wine.inf` (la #589, abajo, «Byte a byte»). La da [fecha.sh](fecha.sh), fuera del contenedor |
 
 Para meter el resultado en el APK, [../bundle/](../bundle/) sustituye el Wine del
 `runtime_bundle.tar.gz`. La app detecta sola que el bundle ha cambiado y lo reextrae.
+
+## Byte a byte (la #589)
+
+**Desde la [#589](../../docs/tareas/589-las-recetas-de-wine-dxvk-vkd3d-proton-y-dosbox-reproducibles.md) (2026-12-04), dos
+compilaciones del mismo commit dan el mismo paquete byte a byte.** Hasta entonces, cada una cambiaba la cabecera de los 1.571 PE (el
+`ld` y el `strip` de mingw ponen en su `TimeDateStamp`, y con ella en la suma `CheckSum`, la hora de enlazar) y la fecha de cada
+fichero del paquete (la de `make install`). Ahora:
+
+- **`SOURCE_DATE_EPOCH`**, exportada antes de `configure`: el `ld` de mingw la toma para la fecha del PE, y **el `strip` también**
+  (sin ella en el `strip`, una DLL enlazada con ella sale con la hora del `strip`: medido en la cuadragésima tercera ronda,
+  `docs/evidencia/r43-pc.md`, 2.2).
+- **El paquete**, con `tar --sort=name --format=gnu --mtime=@$SOURCE_DATE_EPOCH --clamp-mtime --owner=0 --group=0 --numeric-owner` y
+  `gzip -n`: todo con esa fecha, salvo los tres textos de licencia, que conservan la del tarball (`cp -p`).
+- **La fecha la da [fecha.sh](fecha.sh), fuera del contenedor, con git**: la del commit más antiguo de la historia de `HEAD` en que lo
+  que entra en la compilación (`Dockerfile`, `build.sh`, `fuentes.sha256` y los `patches/*.patch`) es igual que en `HEAD`, es decir, la
+  del último cambio de la receta o de un parche. **No es una constante a propósito**: es también la del `wine.inf`, y la app actualiza
+  el prefijo de cada móvil cuando cambia (`isWinePrefixStale`, `NativeRuntimeProvisioner.kt`; Wine hace la misma cuenta con
+  `.update-timestamp`). Así, otro Wine es otra fecha (también al juntar dos ramas que tocaron la receta: la de la unión; y al volver a
+  una receta anterior: la de cuando se escribió), y un cambio en un README no la mueve. **Con cambios sin commit en esos ficheros, la
+  hora de ahora**, con un aviso: una compilación de prueba sale con una fecha nueva y actualiza el prefijo, como antes. Sin la
+  variable, `build.sh` usa la hora de ahora y lo dice.
+- **Sin git** (con el paquete de fuentes de una versión, que lleva la receta y no su historia), la fecha se lee del propio Wine: la del
+  `wine.inf` en el bundle, o el `TimeDateStamp` de cualquiera de sus 1.571 DLL y programas (no los dos `light.msstyles` ni los `.winmd`,
+que vienen así del fuente). Con ella, la receta da el mismo paquete.
+
+Medido el 2026-12-04, con la imagen de la receta de la cuadragésima segunda ronda (`r42-wine-build`, el mismo compilador que el Wine del
+bundle `38a64ed3…`) y la receta del commit `2312cfb2` (`fecha.sh`: 1796390337, 2026-12-04 13:18:57 UTC): **dos compilaciones seguidas, el
+mismo `wine-11.0-playgamespace.tar.gz`** (`b7f9f83b…`, 159.420.444 B); y frente al `opt/wine` del bundle `38a64ed3…`, fichero a fichero,
+los mismos 3.961, 2.390 iguales byte a byte y los 1.571 PE solo con otra fecha y otra suma en su cabecera
+([evidencia](../../docs/evidencia/r44-pc.md), sección 1). **Para el próximo bundle**: el de los assets sigue con el Wine de la #581, con su
+`wine.inf` del 2026-12-02 21:20:56 UTC; uno con este actualizará el prefijo una vez.
 
 ---
 
@@ -77,7 +109,8 @@ Para meter el resultado en el APK, [../bundle/](../bundle/) sustituye el Wine de
 aplica, la compilación se para. Los de upstream llevan el commit en el nombre; **los nuestros,
 `pgs`**, y cada uno está explicado en [patches/README.md](patches/README.md).
 
-**Con la 11.0 hay once, nuestros**:
+**Con la 11.0 hay diecinueve, nuestros**; los once primeros, aquí, y todos, con su porqué, en
+[patches/README.md](patches/README.md):
 
 - `0001-pgs-mfreadwrite-shareable-copy.patch`, que hace que el lector de Media Foundation cree
   compartibles las texturas en las que copia cada frame. Sin él, los vídeos de Unity salen en negro
@@ -173,7 +206,8 @@ directamente bajo Box64.
 
 Si alguna falla, lo dice y sale con error.
 
-**Y desde la #322 (2026-10-29), dos cosas sin probar todavía en una compilación desde cero** (no se ha vuelto a compilar Wine):
+**Y desde la #322 (2026-10-29), dos cosas más**, probadas en una compilación desde cero en la #315 (su evidencia, sección 9) y
+otra vez en la cuadragésima segunda ronda (la #581, `docs/evidencia/r42-bundle.md`):
 
 - **El sha256 del tarball**, en [fuentes.sha256](fuentes.sha256): `c07a6857…` para `wine-11.0.tar.xz`, leído del fichero con que se
   compiló el Wine de los assets, en la imagen `pgs-wine-241-img` (`/tmp/wine-11.0.tar.xz`). El `Dockerfile` lo copia a
@@ -196,6 +230,13 @@ Por qué así y no recompilando: el `opt/wine` del bundle `8a6b1b28…` es, fich
 la suma de los 1.571 PE (medido en la #315: lo demás sale igual, menos los 16 enlaces, que el bundle lleva como copias), y con el apt del día del `Dockerfile` quizá el compilador, para nada que se quiera. Así los binarios son
 los mismos de siempre y lo nuevo, solo los textos, los mismos que pone `build.sh` (el mismo fuente y la misma fecha). Con
 `8a6b1b28…` y el tarball de Wine, `dc5e5286…` (157.576.851 B), igual en dos pasadas; en el bundle, `opt/wine/share/doc/wine/`.
+
+**Desde la [#581](../../docs/tareas/581-el-proximo-bundle-el-parche-0019-de-wine-para-el-video-de.md) (2026-12-02), el Wine del bundle
+sale de la receta entera** (los parches `0001`–`0019`, `docker build` y `docker run` como arriba, con la capa del apt de la imagen
+de hace dos meses en caché: el mismo compilador), sin `textos.py`. Frente al de antes, fichero a fichero: los mismos 3.961, y solo
+las dos `winegstreamer.dll` del `0019` cambian de verdad; 1.569 PE cambian solo en la fecha y la suma de su cabecera, y lo demás,
+igual. Sus 16 enlaces los pasa a copias la receta del bundle, como hace su tar. El árbol compilado, en la imagen
+`pgs-wine-r42-img` (`/tmp/build`, con el `0019`): para un parche nuevo, sobre ella.
 
 ---
 

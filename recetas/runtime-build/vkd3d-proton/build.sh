@@ -30,14 +30,29 @@ cd vkd3d-proton
 [ "$(git rev-parse HEAD)" = "$TAG_COMMIT" ] || { echo "ERROR: $TAG no es $TAG_COMMIT"; exit 1; }
 git submodule update -q --init --recursive --depth 1
 
+# #589: la fecha de lo compilado (la cabecera TimeDateStamp de cada PE, que el ld y el strip de mingw ponen con la hora de
+# enlazar, o con SOURCE_DATE_EPOCH si esta) no es la de compilar, sino la del parche mas nuevo (su cabecera «Date:» de git
+# format-patch; todos la llevan) o, sin ninguno, la del commit de la etiqueta. Exportada: meson y su strip la ven. Y git am con
+# --committer-date-is-author-date: sin el, cada commit de los parches salia con la hora de aplicarlo, otro hash cada vez, y ese
+# hash va dentro de las DLL (el git describe de vkd3d-proton y de dxil-spirv). Asi, dos compilaciones dan las mismas DLL byte a byte.
+EPOCA=$(git log -1 --format=%ct)
+for p in /patches/*.patch /patches/dxil-spirv/*.patch; do
+  f=$(sed -n '1,20s/^Date: //p' "$p" | head -1)
+  [ -n "$f" ] || continue
+  e=$(date -u -d "$f" +%s) || { echo "ERROR: la fecha de $(basename "$p"): $f"; exit 1; }
+  [ "$e" -gt "$EPOCA" ] && EPOCA=$e
+done
+export SOURCE_DATE_EPOCH=$EPOCA
+echo "--> SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH ($(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%d %H:%M:%S') UTC)"
+
 echo "--> parches"
 for p in /patches/*.patch; do echo "    $(basename "$p")"; done
-git -c user.name=pgs -c user.email=pgs@local am -q /patches/*.patch
+git -c user.name=pgs -c user.email=pgs@local am -q --committer-date-is-author-date /patches/*.patch
 echo "    $(git log --oneline "$TAG"..HEAD | wc -l) commits sobre $TAG"
 # Los de dxil-spirv, dentro del submodulo: git am en la raiz no ve sus ficheros.
 DXIL_BASE=$(git -C subprojects/dxil-spirv rev-parse HEAD)
 for p in /patches/dxil-spirv/*.patch; do echo "    dxil-spirv/$(basename "$p")"; done
-git -C subprojects/dxil-spirv -c user.name=pgs -c user.email=pgs@local am -q /patches/dxil-spirv/*.patch
+git -C subprojects/dxil-spirv -c user.name=pgs -c user.email=pgs@local am -q --committer-date-is-author-date /patches/dxil-spirv/*.patch
 echo "    $(git -C subprojects/dxil-spirv log --oneline "$DXIL_BASE"..HEAD | wc -l) commits sobre dxil-spirv ${DXIL_BASE:0:8}"
 
 echo "--> compilando"
@@ -73,8 +88,8 @@ for arch in x64 x32; do
     done
 done
 
-# Determinista en el empaquetado: orden, dueno, permisos, fechas y cabecera gzip fijos. Las DLL las produce el compilador; no se
-# ha comprobado que dos compilaciones den las mismas byte a byte.
+# Determinista en el empaquetado: orden, dueno, permisos, fechas y cabecera gzip fijos. Y las DLL, desde la #589, con
+# SOURCE_DATE_EPOCH (arriba): dos compilaciones, el mismo paquete byte a byte.
 cd new
 find vkd3d -type d -exec chmod 755 {} +
 find vkd3d -type f -exec chmod 644 {} +
