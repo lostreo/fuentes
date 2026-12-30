@@ -236,7 +236,12 @@ sale de la receta entera** (los parches `0001`–`0019`, `docker build` y `docke
 de hace dos meses en caché: el mismo compilador), sin `textos.py`. Frente al de antes, fichero a fichero: los mismos 3.961, y solo
 las dos `winegstreamer.dll` del `0019` cambian de verdad; 1.569 PE cambian solo en la fecha y la suma de su cabecera, y lo demás,
 igual. Sus 16 enlaces los pasa a copias la receta del bundle, como hace su tar. El árbol compilado, en la imagen
-`pgs-wine-r42-img` (`/tmp/build`, con el `0019`): para un parche nuevo, sobre ella.
+`pgs-wine-r42-img` (`/tmp/build`, con el `0019`), y con el `0020` y el `0021`, en `pgs-wine-r61b-img`: para un parche nuevo, sobre esa.
+
+**Con el `0020` y el `0021`** (la #639, 2026-12-23), **el Wine de la versión 8**, en el bundle `a081f823…`: también de la receta entera, con la fecha que da
+[fecha.sh](fecha.sh), `1798025317` (el commit del `0021`). Frente al Wine de `ae893698…`, que es el de la versión 7, los mismos 3.961 ficheros, y solo cambian de verdad
+`bin/wineserver` y las dos `combase.dll`; otros 1.569, en la fecha. **Compilado dos veces, la segunda desde un `git archive` del commit `992e09604` en una carpeta vacía,
+sale el mismo tar byte a byte**: `0fae4b9f…`, 159.407.756 B ([evidencia](../../docs/evidencia/r61-wine-adoptar.md), sección 2).
 
 ---
 

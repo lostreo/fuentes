@@ -1,0 +1,31 @@
+--- a/src/custommem.c	2026-10-14 14:56:30.379640400 +0200
++++ b/src/custommem.c	2026-10-14 14:57:05.130674500 +0200
+@@ -2264,9 +2264,20 @@
+     return 0;
+ }
+ 
++// [pgs #276] Un tamano asi no es el de ningun bloque de codigo: en Buried Stars (Lostreo, #205) protectDB quito la escritura de
++// unos 190 GB de la memoria de Wine de una vez y el nucleo dejo de poder escribir en las pilas de sus hilos (read() -> EFAULT).
++// Esto solo lo dice, con quien llamo, para saber de donde sale; no cambia lo que se hace.
++#define PGS_PROTECT_MAX ((uintptr_t)16 * 1024 * 1024)
++static void pgs_huge_protect(const char* fn, uintptr_t addr, uintptr_t size, void* caller)
++{
++    printf_log(LOG_NONE, "[pgs #276] %s(%p, 0x%zx) protege %zu MB de una vez, desde %p\n", fn, (void*)addr, (size_t)size,
++               (size_t)(size >> 20), caller);
++}
++
+ // Remove the Write flag from an adress range, so DB can be executed safely
+ void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
+ {
++    if(size > PGS_PROTECT_MAX) pgs_huge_protect("protectDBJumpTable", addr, size, __builtin_return_address(0)); // [pgs #276]
+     dynarec_log(LOG_DEBUG, "protectDBJumpTable %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
+     uintptr_t cur = addr&~(box64_pagesize-1);
+@@ -2315,6 +2326,7 @@
+ // Remove the Write flag from an adress range, so DB can be executed safely
+ void protectDB(uintptr_t addr, uintptr_t size)
+ {
++    if(size > PGS_PROTECT_MAX) pgs_huge_protect("protectDB", addr, size, __builtin_return_address(0)); // [pgs #276]
+     dynarec_log(LOG_DEBUG, "protectDB %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
+     uintptr_t cur = addr&~(box64_pagesize-1);

@@ -1,0 +1,24 @@
+From 430a408f0ae964da7be1d136f4f55ddcd195bdb4 Mon Sep 17 00:00:00 2001
+From: Yang Liu <numbksco@gmail.com>
+Date: Thu, 8 Oct 2026 15:01:22 +0800
+Subject: [PATCH] [ARM64_DYNAREC] Fixed x87 top restore on interrupted block
+ (#4539)
+
+
+Upstream commit 430a408f0ae964da7be1d136f4f55ddcd195bdb4, after v0.4.4, backported for #562 of
+Lostreo, without changes but the hunk line (377 -> 376, on top of 0004): when a signal interrupts a
+translated block with a pending x87 stack delta, adjust_arch left emu->top out of 0..7, and the next
+read of ST0 went some 32 GB away. Blood Omen: Legacy of Kain (#505) crashed on it.
+---
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.c b/src/dynarec/arm64/dynarec_arm64_arch.c
+--- a/src/dynarec/arm64/dynarec_arm64_arch.c
++++ b/src/dynarec/arm64/dynarec_arm64_arch.c
+@@ -376,7 +376,7 @@
+     }
+     if(x87) {
+         dynarec_log_prefix(0, LOG_INFO, " x87[%x, pos=%x, type=%x (fpsimd=%p)] ", x87->x87, x87->x87_pos, x87->x87_type, fpsimd);
+-        emu->top -= x87->delta;
++        if (x87->delta) emu->top = (emu->top - x87->delta) & 7;
+         for(int i=0; i<8; ++i) {
+             if(x87->x87&(1<<i)) {
+                 int idx = EMM0 + ((x87->x87_pos>>(i*4))&0x0f);

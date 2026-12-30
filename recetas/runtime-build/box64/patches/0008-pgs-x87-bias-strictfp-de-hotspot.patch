@@ -1,0 +1,31 @@
+--- a/src/emu/x87emu_private.c
++++ b/src/emu/x87emu_private.c
+@@ -80,10 +80,28 @@
+ #endif
+ }
+ // long double (80bits) -> double (64bits)
++// [pgs #563] HotSpot (la JVM de x86 de 32 bits) hace el dmul y el ddiv de un metodo strictfp con el x87 escalando por 2^-15360 y por
++// 2^+15360, dos constantes de 80 bits (StubRoutines::_fpu_subnormal_bias1 y _bias2, que carga con "fld tbyte"): con el exponente de 15
++// bits de un x87, asi redondea los subnormales como un double. Box64 hace el x87 en double, donde 2^-15360 es 0 y 2^+15360 infinito, y
++// el producto daba 0 * infinito = NaN: Math.toDegrees y Math.toRadians (strictfp en la JDK 1.4.2) daban NaN, y en Call of Juarez el
++// jugador acababa en NaN (Lostreo, #563). Como 1.0, el producto se hace en double, que es lo que pide strictfp. El valor de 80 bits
++// original se queda donde lo guarda quien llama (STld(i).ld), asi que un "fstp tbyte" sin tocarlas lo vuelve a escribir tal cual.
++static int pgs_hotspot_strictfp_bias(const void* ld)
++{
++    uint64_t m; uint16_t e;
++    memcpy(&m, ld, 8);
++    memcpy(&e, (const uint8_t*)ld + 8, 2);
++    return m == 0x8000000000000000ULL && (e == 0x03ff || e == 0x7bff);
++}
++
+ void LD2D(void* ld, void* d)
+ {
+     if(BOX64ENV(x87_no80bits)) {
+         *(uint64_t*)d = *(uint64_t*)ld;
++        return;
++    }
++    if(pgs_hotspot_strictfp_bias(ld)) {     // [pgs #563]
++        *(double*)d = 1.0;
+         return;
+     }
+     FPU_t result;

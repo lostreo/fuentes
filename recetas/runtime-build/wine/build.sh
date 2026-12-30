@@ -139,6 +139,18 @@ tar xf "wine-$WINE_VERSION.tar.xz"
 #                  color: sin el, el mezclador del EVR los rechazaba todos y un
 #                  video en I420 no resolvia su topologia,
 #                  MF_E_TOPO_CODEC_NOT_FOUND (Siege of Avalon, #510 y #581).
+#   0020-pgs-server-thread-affinity-for-a-moment  los nucleos que un juego pide
+#                  para un hilo se recuerdan, y es lo que lee si pregunta, pero
+#                  se aplican solo un cuarto de segundo, lo que necesita quien
+#                  los visita para contarlos: elige como en un PC, donde son
+#                  todos iguales, y el 0 de un movil es de los lentos. En el
+#                  POCO F6, ademas, los hilos que nacen despues se quedaban en
+#                  el para siempre (Call of Juarez: Gunslinger, 6 FPS en vez de
+#                  27, #639).
+#   0021-pgs-combase-class-library-cache  combase cierra la clave del registro
+#                  de cada clase de WinRT, que dejaba abierta si todo iba bien, y
+#                  recuerda su DLL: DOOM I pide la misma unas 300 veces por
+#                  segundo, cinco peticiones al wineserver cada una (#639).
 for p in /patches/*.patch; do
   [ -f "$p" ] || continue
   echo "--> parche $(basename "$p")"

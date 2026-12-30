@@ -1,0 +1,58 @@
+From 50855a1e2bdb0bd09135bb84d6904223775f16a5 Mon Sep 17 00:00:00 2001
+From: Alex Beverage <alex.beverage@gmail.com>
+Date: Fri, 6 Nov 2026 09:36:04 -1000
+Subject: [PATCH] [ARM64_DYNAREC] Fix native flags record in signal arch info
+ (#4678)
+
+* [ARM64_DYNAREC] Fix native flags record in signal arch info
+
+The one-bit fields of arch_flags_t were assigned flags&NF_xx directly; only
+NF_EQ is bit 0, so SF, OF, CF and PF were always recorded as clear, and a
+signal landing on a conditional jump got those flags from emu->df or x26
+instead of NZCV. Also drop a stale emu->df when the record isn't deferred,
+so the caller's CHECK_FLAGS doesn't recompute the native bits from it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* [ARM64_DYNAREC] Remove comment in adjust_arch
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+
+Upstream commit 50855a1e2bdb0bd09135bb84d6904223775f16a5, after v0.4.4, backported for #562 of
+Lostreo, without changes but the hunk lines (99 -> 91, 320 -> 309).
+---
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.c b/src/dynarec/arm64/dynarec_arm64_arch.c
+--- a/src/dynarec/arm64/dynarec_arm64_arch.c
++++ b/src/dynarec/arm64/dynarec_arm64_arch.c
+@@ -91,13 +91,13 @@
+         arch->flags = 1;
+         arch->flags_.defered = (dyn->insts[ninst].f_entry!=status_none && dyn->insts[ninst].f_entry!=status_none_pending);
+         uint8_t flags = dyn->insts[ninst].need_nat_flags | dyn->insts[ninst].before_nat_flags;
+-        arch->flags_.vf = flags&NF_VF;
+-        arch->flags_.nf = flags&NF_SF;
+-        arch->flags_.eq = flags&NF_EQ;
+-        arch->flags_.cf = flags&NF_CF;
++        arch->flags_.vf = !!(flags&NF_VF);
++        arch->flags_.nf = !!(flags&NF_SF);
++        arch->flags_.eq = !!(flags&NF_EQ);
++        arch->flags_.cf = !!(flags&NF_CF);
+         if(arch->flags_.cf)
+             arch->flags_.inv_cf = !dyn->insts[ninst].normal_carry;
+-        arch->flags_.pf_v = flags&NF_PF_V;
++        arch->flags_.pf_v = !!(flags&NF_PF_V);
+     }
+     // opcode can handle unaligned
+     arch->unaligned = dyn->insts[ninst].unaligned;
+@@ -309,6 +309,8 @@
+         if(flags->defered) {
+             CHECK_FLAGS(emu);
+             //return;
++        } else {
++            emu->df = d_none;
+         }
+         if(flags->nf) {
+             CONDITIONAL_SET_FLAG(p->uc_mcontext.pstate&(1<<NZCV_N), F_SF);

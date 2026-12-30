@@ -1,0 +1,28 @@
+From b00d767d1a22f1c8b6fce5fba4351953596879c9 Mon Sep 17 00:00:00 2001
+From: Yang Liu <numbksco@gmail.com>
+Date: Thu, 8 Oct 2026 16:39:40 +0800
+Subject: [PATCH] [ARM64_DYNAREC] Fixed ymm_pos encoding in arch restore
+ (#4542)
+
+
+Upstream commit b00d767d1a22f1c8b6fce5fba4351953596879c9, after v0.4.4, backported for #562 of
+Lostreo, without changes but the hunk line (121 -> 120): the ymm position recorded for the arch
+restore of 0004, with the right range and in 64 bits.
+---
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.c b/src/dynarec/arm64/dynarec_arm64_arch.c
+--- a/src/dynarec/arm64/dynarec_arm64_arch.c
++++ b/src/dynarec/arm64/dynarec_arm64_arch.c
+@@ -120,11 +120,11 @@
+                             arch->ymm = 1;
+                             arch->ymm_.ymm |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+                             idx = i;
+-                            if(idx>=EMM0 && idx<=EMM0+8)
++                            if(idx>=EMM0 && idx<EMM0+8)
+                                 idx-=EMM0;
+                             else
+                                 idx-=SCRATCH0-8;
+-                            arch->ymm_.ymm_pos |= idx<<(dyn->insts[ninst].n.neoncache[i].n*4);
++                            arch->ymm_.ymm_pos |= (uint64_t)idx<<(dyn->insts[ninst].n.neoncache[i].n*4);
+                             break;
+                         case NEON_CACHE_ST_D:
+                             arch->x87 = 1;

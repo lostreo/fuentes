@@ -1,0 +1,34 @@
+--- a/src/custommem.c	2026-10-14 15:34:07.828270200 +0200
++++ b/src/custommem.c	2026-10-14 15:34:07.948971600 +0200
+@@ -2266,18 +2266,19 @@
+ 
+ // [pgs #276] Un tamano asi no es el de ningun bloque de codigo: en Buried Stars (Lostreo, #205) protectDB quito la escritura de
+ // unos 190 GB de la memoria de Wine de una vez y el nucleo dejo de poder escribir en las pilas de sus hilos (read() -> EFAULT).
+-// Esto solo lo dice, con quien llamo, para saber de donde sale; no cambia lo que se hace.
++// Lo dice, con quien llamo, y desde el 0002 no lo hace: un bloque de codigo traducido mide unos KB, asi que un rango asi viene
++// de un bloque que ya no es lo que era; sin proteger, ese bloque solo pierde la deteccion de codigo que se reescribe a si mismo.
+ #define PGS_PROTECT_MAX ((uintptr_t)16 * 1024 * 1024)
+ static void pgs_huge_protect(const char* fn, uintptr_t addr, uintptr_t size, void* caller)
+ {
+-    printf_log(LOG_NONE, "[pgs #276] %s(%p, 0x%zx) protege %zu MB de una vez, desde %p\n", fn, (void*)addr, (size_t)size,
++    printf_log(LOG_NONE, "[pgs #276] %s(%p, 0x%zx): %zu MB de una vez, desde %p; no se protege\n", fn, (void*)addr, (size_t)size,
+                (size_t)(size >> 20), caller);
+ }
+ 
+ // Remove the Write flag from an adress range, so DB can be executed safely
+ void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
+ {
+-    if(size > PGS_PROTECT_MAX) pgs_huge_protect("protectDBJumpTable", addr, size, __builtin_return_address(0)); // [pgs #276]
++    if(size > PGS_PROTECT_MAX) { pgs_huge_protect("protectDBJumpTable", addr, size, __builtin_return_address(0)); return; } // [pgs #276]
+     dynarec_log(LOG_DEBUG, "protectDBJumpTable %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
+     uintptr_t cur = addr&~(box64_pagesize-1);
+@@ -2326,7 +2327,7 @@
+ // Remove the Write flag from an adress range, so DB can be executed safely
+ void protectDB(uintptr_t addr, uintptr_t size)
+ {
+-    if(size > PGS_PROTECT_MAX) pgs_huge_protect("protectDB", addr, size, __builtin_return_address(0)); // [pgs #276]
++    if(size > PGS_PROTECT_MAX) { pgs_huge_protect("protectDB", addr, size, __builtin_return_address(0)); return; } // [pgs #276]
+     dynarec_log(LOG_DEBUG, "protectDB %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
+     uintptr_t cur = addr&~(box64_pagesize-1);

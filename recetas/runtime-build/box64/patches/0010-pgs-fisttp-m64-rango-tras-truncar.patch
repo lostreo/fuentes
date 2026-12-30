@@ -1,0 +1,35 @@
+From: Lostreo <pgs@localhost>
+Subject: [PATCH] [INTERP] FISTTP m64: check the range after truncating, and 2^63
+ is out of it
+
+
+Ours, for #598 of Lostreo: upstream 2f47bdff ("[INTERP] Fixed FIST/FISTP/FISTTP
+range check", our 0009) fixed the range check of FIST, FISTP and FISTTP in
+x64rundb.c and x64rundf.c, but not FISTTP m64 (DD /1) in x64rundd.c, which
+still checked the value with isgreater(ST0.d, 2^63): 2^63 passed and the
+conversion overflowed (0x7fffffffffffffff on arm64; an x87 stores
+0x8000000000000000 and sets IE). Upstream main still has it (2026-12-17). Same
+code as 2f47bdff's FISTP m64, with trunc() as its FISTTP. No Date: header, so
+that it does not move SOURCE_DATE_EPOCH (#586).
+---
+
+diff --git a/src/emu/x64rundd.c b/src/emu/x64rundd.c
+--- a/src/emu/x64rundd.c
++++ b/src/emu/x64rundd.c
+@@ -104,11 +104,14 @@
+                 if(STll(0).sref==ST(0).sq)
+                     ED->sq[0] = STll(0).sq;
+                 else {
+-                    if(isgreater(ST0.d, (double)0x7fffffffffffffffLL) || isless(ST0.d, -(double)0x8000000000000000LL) || !isfinite(ST0.d)) {
++                    // [pgs #598] Como hace 2f47bdff con FISTP m64 (x64rundf.c), que dejo este sin tocar: el rango se mira con el valor
++                    // truncado, y 2^63 queda fuera (isgreater(2^63, 2^63) es falso, y la conversion se desbordaba: 0x7fffffffffffffff).
++                    double tmpd = trunc(ST0.d);
++                    if(tmpd >= (double)0x8000000000000000LL || tmpd < -(double)0x8000000000000000LL || !isfinite(tmpd)) {
+                         fpu_raise_invalid(emu);
+                         *(uint64_t*)ED = 0x8000000000000000LL;
+                     } else
+-                        *(int64_t*)ED = ST0.d;
++                        *(int64_t*)ED = tmpd;
+                 }
+                 fpu_do_pop(emu);
+                 break;

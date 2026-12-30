@@ -1,0 +1,159 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] server: the affinity that a game sets for a single thread is remembered, but only applied for a moment
+
+A game that calls SetThreadAffinityMask chooses among the cores of a PC, where they are all alike. On a phone, core 0 is
+one of the slow ones, and it is the one that games choose for their main thread.
+
+And on some phones it is much worse (POCO F6, HyperOS 3, Linux 6.1): from the uid of an app, sched_setaffinity returns
+success and leaves the thread as it was, but the threads that it creates later are born on that single core, and asking
+for all of them again does not free them. Call of Juarez: Gunslinger pins its main thread to core 0 and then creates
+the others: 33 of its 45 threads shared the slowest core, 6 fps instead of 27, and six minutes to load instead of one
+(docs/evidencia/r61-wine-fase0.md, section 5).
+
+So the affinity of a thread is remembered, and that is what the game reads back, but it is only applied for a quarter of a
+second: games visit each core for an instant to count them (with CPUID or GetCurrentProcessorNumber), and that still has to
+work. The affinity of the whole process is applied as before: old games that break with several cores ask for one that way.
+And if the system says yes but does not apply it, ask again for the cores that the thread really has.
+
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -422,6 +422,8 @@
+     thread->base_priority   = 0;
+     thread->disable_boost   = 0;
+     thread->suspend         = 0;
++    thread->affinity_timeout  = NULL;
++    thread->affinity_requests = 0;
+     thread->dbg_hidden      = 0;
+     thread->bypass_proc_suspend = 0;
+     thread->desktop_users   = 0;
+@@ -611,6 +613,8 @@
+     int i;
+ 
+     cleanup_thread_completion( thread );
++    if (thread->affinity_timeout) remove_timeout_user( thread->affinity_timeout );
++    thread->affinity_timeout = NULL;
+     if (thread->context)
+     {
+         thread->context->status = STATUS_ACCESS_DENIED;
+@@ -787,13 +791,14 @@
+     return NULL;
+ }
+ 
+-int set_thread_affinity( struct thread *thread, affinity_t affinity )
++/* [pgs] ask the system for some cores for a thread, without changing the affinity that the thread reports */
++static int apply_thread_affinity( struct thread *thread, affinity_t affinity )
+ {
+     int ret = 0;
+ #ifdef HAVE_SCHED_SETAFFINITY
+     if (thread->unix_tid != -1)
+     {
+-        cpu_set_t set;
++        cpu_set_t set, now, both;
+         int i;
+         affinity_t mask;
+ 
+@@ -802,10 +807,60 @@
+             if (affinity & mask) CPU_SET( i, &set );
+ 
+         ret = sched_setaffinity( thread->unix_tid, sizeof(set), &set );
++
++        /* some Android kernels return success without applying the mask, and yet the threads that this one creates
++         * afterwards are born on that single core and can never leave it. If the thread can still run elsewhere, ask for
++         * what it really has, so that they are born free. */
++        if (!ret && !sched_getaffinity( thread->unix_tid, sizeof(now), &now ))
++        {
++            CPU_AND( &both, &now, &set );
++            if (!CPU_EQUAL( &both, &now )) sched_setaffinity( thread->unix_tid, sizeof(now), &now );
++        }
+     }
+ #endif
++    return ret;
++}
++
++int set_thread_affinity( struct thread *thread, affinity_t affinity )
++{
++    int ret = apply_thread_affinity( thread, affinity );
++
+     if (!ret) thread->affinity = affinity;
+     return ret;
++}
++
++static void affinity_timeout( void *private )
++{
++    struct thread *thread = private;
++
++    thread->affinity_timeout = NULL;
++    apply_thread_affinity( thread, thread->process->affinity );
++}
++
++/* [pgs] The affinity that a program asks for a single thread. Programs choose cores for a PC, where they are all alike, but on
++ * a phone core 0 is one of the slow ones. So it is remembered, and that is what the program reads back, but only applied for
++ * a moment: enough for the ones that visit each core to count them, and not to keep a thread on a slow one. And a thread that
++ * does it all the time (Rebel Galaxy, 670 times per second around its clock) is left alone after the first ones. */
++static void set_requested_affinity( struct thread *thread, affinity_t affinity )
++{
++    int applied = thread->affinity_timeout != NULL;
++
++    if (applied) remove_timeout_user( thread->affinity_timeout );
++    thread->affinity_timeout = NULL;
++    thread->affinity = affinity;
++    if (thread->unix_tid == -1) return;  /* init_thread will do it */
++
++    if (affinity != thread->process->affinity && thread->affinity_requests < 64)
++    {
++        thread->affinity_requests++;
++        if (!apply_thread_affinity( thread, affinity ))
++        {
++            thread->affinity_timeout = add_timeout_user( -TICKS_PER_SEC / 4, affinity_timeout, thread );
++            if (thread->affinity_timeout) return;
++            applied = 1;
++        }
++    }
++    if (applied) apply_thread_affinity( thread, thread->process->affinity );
+ }
+ 
+ affinity_t get_thread_affinity( struct thread *thread )
+@@ -916,8 +971,8 @@
+             set_error( STATUS_INVALID_PARAMETER );
+         else if (thread->state == TERMINATED)
+             set_error( STATUS_THREAD_IS_TERMINATING );
+-        else if (set_thread_affinity( thread, req->affinity ))
+-            file_set_error();
++        else
++            set_requested_affinity( thread, req->affinity );
+     }
+     if (req->mask & SET_THREAD_INFO_TOKEN)
+         security_set_thread_token( thread, req->token );
+@@ -1760,7 +1815,10 @@
+     if (!process->parent_id)
+         process->affinity = current->affinity = get_thread_affinity( current );
+     else
+-        set_thread_affinity( current, current->affinity );
++    {
++        apply_thread_affinity( current, process->affinity );
++        if (current->affinity != process->affinity) set_requested_affinity( current, current->affinity );
++    }
+ 
+     set_thread_base_priority( current, current->base_priority );
+ 
+@@ -1800,7 +1858,8 @@
+     init_thread_context( current );
+     generate_debug_event( current, DbgCreateThreadStateChange, &req->entry );
+     set_thread_base_priority( current, current->base_priority );
+-    set_thread_affinity( current, current->affinity );
++    apply_thread_affinity( current, current->process->affinity );
++    if (current->affinity != current->process->affinity) set_requested_affinity( current, current->affinity );
+ 
+     reply->suspend = (is_thread_suspended( current ) || current->context != NULL);
+ }
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -84,6 +84,8 @@
+     client_ptr_t           teb;           /* TEB address (in client address space) */
+     client_ptr_t           entry_point;   /* entry point (in client address space) */
+     affinity_t             affinity;      /* affinity mask */
++    struct timeout_user   *affinity_timeout;  /* [pgs] when to stop applying the affinity that a program asked for */
++    unsigned int           affinity_requests; /* [pgs] how many of them have been applied */
+     int                    priority;      /* current thread priority */
+     int                    base_priority; /* base priority level (relative to process base priority class) */
+     int                    disable_boost; /* disable thread priority boost */

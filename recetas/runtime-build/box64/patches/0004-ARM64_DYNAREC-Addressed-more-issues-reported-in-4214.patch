@@ -1,0 +1,72 @@
+From 09124eb6effcab7b7a3de46ced8aecd0c642df37 Mon Sep 17 00:00:00 2001
+From: Yang Liu <numbksco@gmail.com>
+Date: Sun, 9 Aug 2026 15:46:08 +0800
+Subject: [PATCH] [ARM64_DYNAREC] Addressed more issues reported in #4214
+ (#4220)
+
+* [ARM64_DYNAREC] Addressed more issues reported in ptitSeb#4214
+
+* review
+
+Upstream commit 09124eb6effcab7b7a3de46ced8aecd0c642df37, after v0.4.4, backported for #562 of
+Lostreo: ONLY its hunks of src/dynarec/arm64/dynarec_arm64_arch.c (the rest of the commit, in other
+files of the dynarec, is not taken). Those hunks fix the state that adjust_arch rebuilds when a signal
+interrupts a translated block: arch_build kept only the last x87 register (x87_pos and x87_type with =
+instead of |=), adjust_arch read the ymm registers from their number and not from their recorded
+position, and 'EMM0 + (x87_pos>>(i*4))&0x0f' masked the sum. Needed before 0005: its context is the
+line with the parentheses. Hunk lines adapted to v0.4.4.
+---
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.c b/src/dynarec/arm64/dynarec_arm64_arch.c
+--- a/src/dynarec/arm64/dynarec_arm64_arch.c
++++ b/src/dynarec/arm64/dynarec_arm64_arch.c
+@@ -129,20 +129,20 @@
+                         case NEON_CACHE_ST_D:
+                             arch->x87 = 1;
+                             arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_D)<<(dyn->insts[ninst].n.neoncache[i].n*2);
++                            arch->x87_.x87_pos |= (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
++                            arch->x87_.x87_type |= (X87_ST_D)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+                             break;
+                         case NEON_CACHE_ST_F:
+                             arch->x87 = 1;
+                             arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_F)<<(dyn->insts[ninst].n.neoncache[i].n*2);
++                            arch->x87_.x87_pos |= (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
++                            arch->x87_.x87_type |= (X87_ST_F)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+                             break;
+                         case NEON_CACHE_ST_I64:
+                             arch->x87 = 1;
+                             arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_I64)<<(dyn->insts[ninst].n.neoncache[i].n*2);
++                            arch->x87_.x87_pos |= (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
++                            arch->x87_.x87_type |= (X87_ST_I64)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+                             break;
+                         case NEON_CACHE_XMMR:
+                         case NEON_CACHE_YMMR:
+@@ -358,12 +358,8 @@
+         dynarec_log_prefix(0, LOG_INFO, " ymm[%x, pos=%x, 0=%x (fpsimd=%p)] ", ymm->ymm, ymm->ymm_pos, ymm->ymm0, fpsimd);
+         for(int i=0; i<16; ++i) {
+             if(fpsimd && (ymm->ymm>>i)&1) {
+-                int idx = (ymm->ymm_pos>>(i*4))&0xf;
+-                if(i>7) {
+-                    idx = SCRATCH0 + i - 8;
+-                } else {
+-                    idx = EMM0 + i;
+-                }
++                int pos = (ymm->ymm_pos>>(i*4))&0xf;
++                int idx = (pos>7) ? (SCRATCH0 + pos - 8) : (EMM0 + pos);
+                 emu->ymm[i].u128 = fpsimd->vregs[idx];
+             }
+             if(ymm->ymm0&(1<<i))
+@@ -383,7 +379,7 @@
+         emu->top -= x87->delta;
+         for(int i=0; i<8; ++i) {
+             if(x87->x87&(1<<i)) {
+-                int idx = EMM0 + (x87->x87_pos>>(i*4))&0x0f;
++                int idx = EMM0 + ((x87->x87_pos>>(i*4))&0x0f);
+                 int t = (x87->x87_type>>(i*2))&0x3;
+                 switch (t) {
+                     case X87_ST_F:

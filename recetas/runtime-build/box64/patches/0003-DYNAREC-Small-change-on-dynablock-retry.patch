@@ -1,0 +1,27 @@
+From eb49d3d97f3a21844f903d99dca80dec7add36bd Mon Sep 17 00:00:00 2001
+From: ptitSeb <sebastien.chev@gmail.com>
+Date: Sun, 13 Sep 2026 18:19:13 +0200
+Subject: [PATCH] [DYNAREC] Small change on dynablock retry
+
+Upstream commit eb49d3d97f3a21844f903d99dca80dec7add36bd, after v0.4.4,
+backported for #276 of Lostreo: only the hunk line changes (650 -> 559).
+---
+ src/dynarec/dynarec_native.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 7e034b44e4..a9a917804b 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -559,9 +559,9 @@ dynablock_t* FillBlock64(uintptr_t addr, int is32bits, int inst_max, int is_new,
+             state = BUILD_PASS0;
+             if (SigSetJmp(GET_JUMPBUFF(dynarec_jmpbuf), 1)) {
+                 if(state==BUILD_PASS0 && helper.size>1) {
+-                    end = helper.insts[helper.size].x64.addr;
+                     --helper.size;
+-                    printf_log(LOG_INFO, "FillBlock at %p triggered a segfault, truncating at %d\n", (void*)addr, helper.size);
++                    end = helper.insts[helper.size].x64.addr;
++                    printf_log(LOG_INFO, "FillBlock at %p triggered a segfault, truncating at %d(%p)\n", (void*)addr, helper.size, (void*)end);
+                     state = BUILD_PASS1;
+                 } else {
+                     printf_log(LOG_INFO, "FillBlock at %p triggered a segfault (state=%d, size=%d), canceling\n", (void*)addr, state, helper.size);

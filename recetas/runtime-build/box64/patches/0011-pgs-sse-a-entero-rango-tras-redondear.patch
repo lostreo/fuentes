@@ -1,0 +1,257 @@
+From: Lostreo <pgs@localhost>
+Subject: [PATCH] [INTERP] CVT(T)SD2SI and CVTTPD2DQ: check the range after
+ rounding
+
+
+Ours, for #647 of Lostreo: the SSE side of what upstream 2f47bdff ("[INTERP]
+Fixed FIST/FISTP/FISTTP range check", our 0009) fixed for the x87. The 32-bit
+CVTTSD2SI and CVTSD2SI, CVTTPD2DQ and their VEX forms compared the source with
+0x7fffffff before truncating or rounding it, so 2147483647.25, .5 and .75 gave
+0x80000000 where an x86 gives 0x7fffffff. Round first, then check both ends:
+below -2^31 the value was already right (the arm64 conversion saturates), but
+IE was not set. The other conversions (single precision, CVTPD2DQ, MMX, 64 bits)
+already gave what an x86 gives, and so does the dynarec with
+BOX64_DYNAREC_FASTROUND=0: tools/runtime-diagnostics/box64/sseconv647.c.
+Upstream main still has it (526c3176, 2026-12-22). No Date: header, so that it
+does not move SOURCE_DATE_EPOCH (#586).
+---
+
+diff --git a/src/emu/x64runf20f.c b/src/emu/x64runf20f.c
+--- a/src/emu/x64runf20f.c
++++ b/src/emu/x64runf20f.c
+@@ -107,11 +107,14 @@
+             } else
+                 GD->sq[0] = EX->d[0];
+         } else {
+-            if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++            // [pgs #647] El rango se mira con el valor ya truncado, como hace 2f47bdff con FISTTP: 2147483647.5 cabe
++            // (0x7fffffff), y salia 0x80000000.
++            double tmpd = trunc(EX->d[0]);
++            if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                 mxcsr_raise_invalid(emu);
+                 GD->dword[0] = 0x80000000;
+             } else
+-                GD->sdword[0] = EX->d[0];
++                GD->sdword[0] = tmpd;
+             GD->dword[1] = 0;
+         }
+         break;
+@@ -143,28 +146,32 @@
+                         break;
+                 }
+         } else {
+-            if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++            // [pgs #647] Se redondea antes de mirar el rango, como hace 2f47bdff con FISTP: 2147483647.25 al mas cercano
++            // cabe (0x7fffffff), y salia 0x80000000.
++            double tmpd = EX->d[0];
++            switch(emu->mxcsr.f.MXCSR_RC) {
++                case ROUND_Nearest: {
++                    int round = fegetround();
++                    fesetround(FE_TONEAREST);
++                    tmpd = nearbyint(tmpd);
++                    fesetround(round);
++                    break;
++                }
++                case ROUND_Down:
++                    tmpd = floor(tmpd);
++                    break;
++                case ROUND_Up:
++                    tmpd = ceil(tmpd);
++                    break;
++                case ROUND_Chop:
++                    tmpd = trunc(tmpd);
++                    break;
++            }
++            if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                 mxcsr_raise_invalid(emu);
+                 GD->dword[0] = 0x80000000;
+             } else
+-                switch(emu->mxcsr.f.MXCSR_RC) {
+-                    case ROUND_Nearest: {
+-                        int round = fegetround();
+-                        fesetround(FE_TONEAREST);
+-                        GD->sdword[0] = nearbyint(EX->d[0]);
+-                        fesetround(round);
+-                        break;
+-                    }
+-                    case ROUND_Down:
+-                        GD->sdword[0] = floor(EX->d[0]);
+-                        break;
+-                    case ROUND_Up:
+-                        GD->sdword[0] = ceil(EX->d[0]);
+-                        break;
+-                    case ROUND_Chop:
+-                        GD->sdword[0] = EX->d[0];
+-                        break;
+-                }
++                GD->sdword[0] = tmpd;
+             GD->dword[1] = 0;
+         }
+         break;
+diff --git a/src/emu/x64runavxf20f.c b/src/emu/x64runavxf20f.c
+--- a/src/emu/x64runavxf20f.c
++++ b/src/emu/x64runavxf20f.c
+@@ -124,11 +124,14 @@
+                 } else
+                     GD->sq[0] = EX->d[0];
+             } else {
+-                if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++                // [pgs #647] El rango se mira con el valor ya truncado, como hace 2f47bdff con FISTTP: 2147483647.5 cabe
++                // (0x7fffffff), y salia 0x80000000.
++                double tmpd = trunc(EX->d[0]);
++                if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                     mxcsr_raise_invalid(emu);
+                     GD->dword[0] = 0x80000000;
+                 } else
+-                    GD->sdword[0] = EX->d[0];
++                    GD->sdword[0] = tmpd;
+                 GD->dword[1] = 0;
+             }
+             break;
+@@ -160,28 +163,32 @@
+                             break;
+                     }
+             } else {
+-                if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++                // [pgs #647] Se redondea antes de mirar el rango, como hace 2f47bdff con FISTP: 2147483647.25 al mas cercano
++                // cabe (0x7fffffff), y salia 0x80000000.
++                double tmpd = EX->d[0];
++                switch(emu->mxcsr.f.MXCSR_RC) {
++                    case ROUND_Nearest: {
++                        int round = fegetround();
++                        fesetround(FE_TONEAREST);
++                        tmpd = nearbyint(tmpd);
++                        fesetround(round);
++                        break;
++                    }
++                    case ROUND_Down:
++                        tmpd = floor(tmpd);
++                        break;
++                    case ROUND_Up:
++                        tmpd = ceil(tmpd);
++                        break;
++                    case ROUND_Chop:
++                        tmpd = trunc(tmpd);
++                        break;
++                }
++                if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                     mxcsr_raise_invalid(emu);
+                     GD->dword[0] = 0x80000000;
+                 } else
+-                    switch(emu->mxcsr.f.MXCSR_RC) {
+-                        case ROUND_Nearest: {
+-                            int round = fegetround();
+-                            fesetround(FE_TONEAREST);
+-                            GD->sdword[0] = nearbyint(EX->d[0]);
+-                            fesetround(round);
+-                            break;
+-                        }
+-                        case ROUND_Down:
+-                            GD->sdword[0] = floor(EX->d[0]);
+-                            break;
+-                        case ROUND_Up:
+-                            GD->sdword[0] = ceil(EX->d[0]);
+-                            break;
+-                        case ROUND_Chop:
+-                            GD->sdword[0] = EX->d[0];
+-                            break;
+-                    }
++                    GD->sdword[0] = tmpd;
+                 GD->dword[1] = 0;
+             }
+             break;
+diff --git a/src/emu/x64run660f.c b/src/emu/x64run660f.c
+--- a/src/emu/x64run660f.c
++++ b/src/emu/x64run660f.c
+@@ -2508,22 +2508,28 @@
+             GX->uw[i] = (tmp32s>>16)&0xffff;
+         }
+         break;
+-    case 0xE6:  /* CVTTPD2DQ Gx, Ex */
++    case 0xE6: {  /* CVTTPD2DQ Gx, Ex */
++        double tmpd;
+         nextop = F8;
+         GETEX(0);
+         GETGX;
+-        if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++        // [pgs #647] El rango se mira con el valor ya truncado, como hace 2f47bdff con FISTTP: 2147483647.5 cabe
++        // (0x7fffffff), y salia 0x80000000.
++        tmpd = trunc(EX->d[0]);
++        if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+             mxcsr_raise_invalid(emu);
+             GX->ud[0] = 0x80000000;
+         } else
+-            GX->sd[0] = EX->d[0];
+-        if(isnan(EX->d[1]) || isinf(EX->d[1]) || EX->d[1]>(double)0x7fffffff) {
++            GX->sd[0] = tmpd;
++        tmpd = trunc(EX->d[1]);
++        if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+             mxcsr_raise_invalid(emu);
+             GX->ud[1] = 0x80000000;
+         } else
+-            GX->sd[1] = EX->d[1];
++            GX->sd[1] = tmpd;
+         GX->q[1] = 0;
+         break;
++    }
+     case 0xE7:   /* MOVNTDQ Ex, Gx */
+         nextop = F8;
+         if(!MODREG) {
+diff --git a/src/emu/x64runavx660f.c b/src/emu/x64runavx660f.c
+--- a/src/emu/x64runavx660f.c
++++ b/src/emu/x64runavx660f.c
+@@ -1745,37 +1745,45 @@
+             } else
+                 GY->u128 = 0;
+             break;
+-        case 0xE6:  /* CVTTPD2DQ Gx, Ex */
++        case 0xE6: {  /* CVTTPD2DQ Gx, Ex */
++            double tmpd;
+             nextop = F8;
+             GETEX(0);
+             GETGX;
+             GETGY;
+-            if(isnan(EX->d[0]) || isinf(EX->d[0]) || EX->d[0]>(double)0x7fffffff) {
++            // [pgs #647] El rango se mira con el valor ya truncado, como hace 2f47bdff con FISTTP: 2147483647.5 cabe
++            // (0x7fffffff), y salia 0x80000000.
++            tmpd = trunc(EX->d[0]);
++            if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                 mxcsr_raise_invalid(emu);
+                 GX->ud[0] = 0x80000000;
+             } else
+-                GX->sd[0] = EX->d[0];
+-            if(isnan(EX->d[1]) || isinf(EX->d[1]) || EX->d[1]>(double)0x7fffffff) {
++                GX->sd[0] = tmpd;
++            tmpd = trunc(EX->d[1]);
++            if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                 mxcsr_raise_invalid(emu);
+                 GX->ud[1] = 0x80000000;
+             } else
+-                GX->sd[1] = EX->d[1];
++                GX->sd[1] = tmpd;
+             if(vex.l) {
+                 GETEY;
+-                if(isnan(EY->d[0]) || isinf(EY->d[0]) || EY->d[0]>(double)0x7fffffff) {
++                tmpd = trunc(EY->d[0]);
++                if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                     mxcsr_raise_invalid(emu);
+                     GX->ud[2] = 0x80000000;
+                 } else
+-                    GX->sd[2] = EY->d[0];
+-                if(isnan(EY->d[1]) || isinf(EY->d[1]) || EY->d[1]>(double)0x7fffffff) {
++                    GX->sd[2] = tmpd;
++                tmpd = trunc(EY->d[1]);
++                if(!isfinite(tmpd) || tmpd>(double)0x7fffffff || tmpd<-(double)0x80000000LL) {
+                     mxcsr_raise_invalid(emu);
+                     GX->ud[3] = 0x80000000;
+                 } else
+-                    GX->sd[3] = EY->d[1];
++                    GX->sd[3] = tmpd;
+             } else
+                 GX->q[1] = 0;
+             GY->u128 = 0;
+             break;
++        }
+         case 0xE7:   /* VMOVNTDQ Ex, Gx */
+             nextop = F8;
+             if(!MODREG) {

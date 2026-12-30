@@ -1,0 +1,135 @@
+From 2f47bdff3ae9b3b7fb462fea0579cd3e87551e75 Mon Sep 17 00:00:00 2001
+From: Yang Liu <numbksco@gmail.com>
+Date: Wed, 7 Oct 2026 15:47:58 +0800
+Subject: [PATCH] [INTERP] Fixed FIST/FISTP/FISTTP range check (#4534)
+
+
+Upstream commit 2f47bdff3ae9b3b7fb462fea0579cd3e87551e75, after v0.4.4, backported for #598 of
+Lostreo, without changes but the hunk lines (each one, one line earlier in v0.4.4): the
+interpreter checked the range of FIST/FISTP/FISTTP on the value before
+rounding it, so FISTP m32 of 2147483647.5 truncating gave 0x80000000 where an x87 gives
+0x7fffffff. Now it rounds first (trunc for FISTTP) and checks the rounded value; and FISTP m64
+takes 2^63 as out of range.
+---
+ src/emu/x64rundb.c | 16 ++++++++++------
+ src/emu/x64rundf.c | 22 +++++++++++++---------
+ 2 files changed, 23 insertions(+), 15 deletions(-)
+
+diff --git a/src/emu/x64rundb.c b/src/emu/x64rundb.c
+index 5c12a9bd50..256129fc4e 100644
+--- a/src/emu/x64rundb.c
++++ b/src/emu/x64rundb.c
+@@ -31,6 +31,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
+ {
+     uint8_t nextop;
+     int32_t tmp32s;
++    double tmpd;
+     reg64_t *oped;
+     #ifdef TEST_INTERPRETER
+     x64emu_t*emu = test->emu;
+@@ -147,30 +148,33 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 break;
+             case 1: /* FISTTP Ed, ST0 */
+                 GETE4(0);
+-                if(isgreater(ST0.d, (double)0x7fffffff) || isless(ST0.d, -(double)0x80000000U) || !isfinite(ST0.d)) {
++                tmpd = trunc(ST0.d);
++                if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
+                     fpu_raise_invalid(emu);
+                     ED->sdword[0] = 0x80000000;
+                 } else
+-                    ED->sdword[0] = ST0.d;
++                    ED->sdword[0] = tmpd;
+                 fpu_do_pop(emu);
+                 break;
+             case 2: /* FIST Ed, ST0 */
+                 GETE4(0);
+-                if(isgreater(ST0.d, (double)0x7fffffff) || isless(ST0.d, -(double)0x80000000U) || !isfinite(ST0.d)) {
++                tmpd = fpu_round(emu, ST0.d);
++                if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
+                     fpu_raise_invalid(emu);
+                     ED->sdword[0] = 0x80000000;
+                 } else {
+-                    volatile int32_t tmp = fpu_round(emu, ST0.d);    // tmp to avoid BUS ERROR
++                    volatile int32_t tmp = (int32_t)tmpd;    // tmp to avoid BUS ERROR
+                     ED->sdword[0] = tmp;
+                 }
+                 break;
+             case 3: /* FISTP Ed, ST0 */
+                 GETE4(0);
+-                if(isgreater(ST0.d, (double)0x7fffffff) || isless(ST0.d, -(double)0x80000000U) || !isfinite(ST0.d)) {
++                tmpd = fpu_round(emu, ST0.d);
++                if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
+                     fpu_raise_invalid(emu);
+                     ED->sdword[0] = 0x80000000;
+                 } else {
+-                    volatile int32_t tmp = fpu_round(emu, ST0.d);    // tmp to avoid BUS ERROR
++                    volatile int32_t tmp = (int32_t)tmpd;    // tmp to avoid BUS ERROR
+                     ED->sdword[0] = tmp;
+                 }
+                 fpu_do_pop(emu);
+diff --git a/src/emu/x64rundf.c b/src/emu/x64rundf.c
+index 5170aff363..092dd6af98 100644
+--- a/src/emu/x64rundf.c
++++ b/src/emu/x64rundf.c
+@@ -29,6 +29,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
+ {
+     uint8_t nextop;
+     int16_t tmp16s;
++    double tmpd;
+     int64_t tmp64s;
+     reg64_t *oped;
+     #ifdef TEST_INTERPRETER
+@@ -106,29 +107,31 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             break;
+         case 1: /* FISTTP Ew, ST0 */
+             GETEW(0);
+-            tmp16s = ST0.d;
+-            if(isgreater(ST0.d, (double)(int32_t)0x7fff) || isless(ST0.d, -(double)(int32_t)0x8000) || !isfinite(ST0.d)) {
++            tmpd = trunc(ST0.d);
++            if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
+                 fpu_raise_invalid(emu);
+                 EW->sword[0] = 0x8000;
+             } else
+-                EW->sword[0] = tmp16s;
++                EW->sword[0] = tmpd;
+             fpu_do_pop(emu);
+             break;
+         case 2: /* FIST Ew, ST0 */
+             GETEW(0);
+-            if(isgreater(ST0.d, (double)(int32_t)0x7fff) || isless(ST0.d, -(double)(int32_t)0x8000) || !isfinite(ST0.d)) {
++            tmpd = fpu_round(emu, ST0.d);
++            if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
+                 fpu_raise_invalid(emu);
+                 EW->sword[0] = 0x8000;
+             } else
+-                EW->sword[0] = fpu_round(emu, ST0.d);
++                EW->sword[0] = tmpd;
+             break;
+         case 3: /* FISTP Ew, ST0 */
+             GETEW(0);
+-            if(isgreater(ST0.d, (double)(int32_t)0x7fff) || isless(ST0.d, -(double)(int32_t)0x8000) || !isfinite(ST0.d)) {
++            tmpd = fpu_round(emu, ST0.d);
++            if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
+                 fpu_raise_invalid(emu);
+                 EW->sword[0] = 0x8000;
+             } else
+-                EW->sword[0] = fpu_round(emu, ST0.d);
++                EW->sword[0] = tmpd;
+             fpu_do_pop(emu);
+             break;
+         case 4: /* FBLD ST0, tbytes */
+@@ -154,11 +157,12 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             if(STll(0).sref==ST(0).sq)
+                 ED->sq[0] = STll(0).sq;
+             else {
+-                if(isgreater(ST0.d, (double)0x7fffffffffffffffLL) || isless(ST0.d, -(double)0x8000000000000000LL) || !isfinite(ST0.d)) {
++                tmpd = fpu_round(emu, ST0.d);
++                if(tmpd >= (double)0x8000000000000000LL || tmpd < -(double)0x8000000000000000LL || !isfinite(tmpd)) {
+                     fpu_raise_invalid(emu);
+                     ED->sq[0] = 0x8000000000000000LL;
+                 } else
+-                    ED->sq[0] = fpu_round(emu, ST0.d);
++                    ED->sq[0] = tmpd;
+             }
+             fpu_do_pop(emu);
+             break;

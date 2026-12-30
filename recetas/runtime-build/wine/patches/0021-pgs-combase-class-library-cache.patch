@@ -1,0 +1,103 @@
+From: Play GameSpace <pgs@localhost>
+Subject: [PATCH] combase: close the key of a runtime class, and remember its library
+
+get_library_for_classid only closed the key of the class when something failed: each RoGetActivationFactory leaked a
+handle. DOOM I (Unity) asks for Windows.System.DispatcherQueue about 300 times per second from two threads while it runs:
+in a minute, its handles went from 95,080 to 155,804.
+
+And each of those calls opened two keys and read a value twice: 1,550 of its 8,500 requests per second to the server, to
+learn the same path again. The library of a class found in the registry is now remembered while the process lives.
+
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -28,6 +28,7 @@
+ #include "combase_private.h"
+ 
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(combase);
+ 
+@@ -40,6 +41,61 @@
+     DWORD threading_model;
+ };
+ 
++/* [pgs] The library of each class that has been found in the registry: programs ask for the same one hundreds of times per
++ * second (DOOM I), and each time takes five requests to the server. */
++struct class_library
++{
++    struct list entry;
++    WCHAR *library;
++    WCHAR classid[1];
++};
++static struct list class_libraries = LIST_INIT(class_libraries);
++static SRWLOCK class_libraries_lock = SRWLOCK_INIT;
++
++static WCHAR *get_known_library(const WCHAR *classid)
++{
++    struct class_library *known;
++    WCHAR *library = NULL;
++
++    AcquireSRWLockShared(&class_libraries_lock);
++    LIST_FOR_EACH_ENTRY(known, &class_libraries, struct class_library, entry)
++    {
++        if (wcsicmp(known->classid, classid)) continue;
++        library = wcsdup(known->library);
++        break;
++    }
++    ReleaseSRWLockShared(&class_libraries_lock);
++    return library;
++}
++
++static void add_known_library(const WCHAR *classid, const WCHAR *library)
++{
++    struct class_library *known, *new;
++
++    if (!(new = malloc(offsetof(struct class_library, classid[wcslen(classid) + 1])))) return;
++    if (!(new->library = wcsdup(library)))
++    {
++        free(new);
++        return;
++    }
++    wcscpy(new->classid, classid);
++
++    AcquireSRWLockExclusive(&class_libraries_lock);
++    LIST_FOR_EACH_ENTRY(known, &class_libraries, struct class_library, entry)
++        if (!wcsicmp(known->classid, classid)) break;
++    if (&known->entry == &class_libraries)  /* not added by another thread */
++    {
++        list_add_tail(&class_libraries, &new->entry);
++        new = NULL;
++    }
++    ReleaseSRWLockExclusive(&class_libraries_lock);
++    if (new)
++    {
++        free(new->library);
++        free(new);
++    }
++}
++
+ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
+ {
+     ACTCTX_SECTION_KEYED_DATA data;
+@@ -60,6 +116,8 @@
+         *out = wcsdup(ptr);
+         return S_OK;
+     }
++
++    if ((*out = get_known_library(classid))) return S_OK;
+ 
+     /* load class registry key */
+     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId",
+@@ -108,8 +166,10 @@
+         buf = expanded;
+     }
+ 
++    add_known_library(classid, buf);
+     *out = buf;
+-    return S_OK;
++    buf = NULL;
++    hr = S_OK;
+ 
+ done:
+     free(buf);

@@ -16,7 +16,7 @@ Dos clases, y el nombre dice cuál es cada uno:
 `values/` y `values-es/`: `ThirdPartyLicensesTest` lo comprueba (el `0018` entró sin contarlo y salió al
 juntar, `7ccecc66`).
 
-## Los de hoy (Wine 11.0): `0001` a `0019`, los diecinueve nuestros
+## Los de hoy (Wine 11.0): `0001` a `0021`, los veintiuno nuestros
 
 ### `0001-pgs-mfreadwrite-shareable-copy.patch` — nuestro, tarea #73
 
@@ -586,6 +586,51 @@ segunda ronda: [../../../docs/evidencia/r42-bundle.md](../../../docs/evidencia/r
 **Upstream**: en `master` (leído el 2026-12-02 en la réplica de GitHub) el procesador de vídeo ya no está en `winegstreamer`: pasó a
 `dlls/msvproc/` en junio de 2026, reescrito sobre libswscale, y su `GetOutputAvailableType` solo pone el tipo y el subtipo, sin
 `MF_MT_ALL_SAMPLES_INDEPENDENT`. Si el mezclador de `master` los sigue rechazando, sin comprobar. **No se manda como código** (arriba).
+
+### `0020-pgs-server-thread-affinity-for-a-moment.patch` — nuestro, tarea #639
+
+**Qué arregla**: en el POCO F6, Call of Juarez: Gunslinger iba a 6 FPS y tardaba casi seis minutos en cargar, y Tomb Raider: Anniversary iba
+a 36 FPS. Con el parche, 27 FPS y un minuto, y 58 FPS.
+
+**Por qué**: un juego que ata un hilo a un núcleo (`SetThreadAffinityMask`) elige como en un PC, donde son todos iguales, y el que elige
+para su hilo principal es casi siempre el 0, que en un móvil es de los lentos. Y en el F6 (HyperOS 3, Linux 6.1) es peor: desde el uid de la
+app, `sched_setaffinity` contesta que sí y no cambia al hilo, pero los hilos que ese hilo crea después nacen atados a ese núcleo, y pedir
+otra vez todos no los suelta. Así se quedaban en el núcleo 0 los de DXVK, los del sonido y los de trabajo del juego.
+
+**El cambio**, solo en `server/thread.c` y `thread.h`:
+
+- Los núcleos que un juego pide para **un hilo** se recuerdan, y es lo que lee si pregunta después, pero se aplican **un cuarto de segundo**.
+  Un cuarto y no nada: hay juegos que se atan un instante a cada núcleo para contarlos, con `CPUID` o `GetCurrentProcessorNumber`, y sin
+  aplicarlos contarían mal (lo vio el test `ntdll:info` de Wine, con 15 fallos en una primera versión que no los aplicaba nunca).
+- Un hilo que lo pide sin parar (Rebel Galaxy, unas 670 veces por segundo, alrededor de su reloj) se deja en paz tras las primeras 64.
+- Los núcleos que un juego pide para **todo el proceso** se aplican como antes: es como un juego antiguo pide uno solo porque con varios se
+  rompe.
+- Si el sistema dice que sí y no los aplica, se piden otra vez los que el hilo tiene de verdad, para que los que cree nazcan sueltos.
+
+**Cómo se midió**: [../../../docs/evidencia/r61-wine-fase0.md](../../../docs/evidencia/r61-wine-fase0.md), sección 11, con las partidas
+alternadas y los 34 juegos en que se miró quién pide núcleos. Se recompiló solo `server/` sobre `pgs-wine-r42-img`: sin el parche sale el
+`wineserver` del bundle (`56ad6a4b…`), y con él, `7b909ba3…`. Los tests de Wine `kernel32:thread`, `kernel32:process`, `ntdll:info` y
+`ntdll:thread` fallan en lo mismo con los dos: nada, salvo 48 comprobaciones de `kernel32:process` que ya fallaban.
+
+**Upstream**: es de móviles, donde los núcleos no son iguales; en un PC no hace falta. **No se manda como código** (arriba).
+
+### `0021-pgs-combase-class-library-cache.patch` — nuestro, tarea #639
+
+**Qué arregla**: DOOM I pregunta unas 300 veces por segundo, mientras dura la partida, por la misma clase de WinRT
+(`Windows.System.DispatcherQueue`), y cada vez le costaba al `wineserver` cinco peticiones: el 18 % de todas las del juego. Y cada una
+dejaba un manejador abierto para siempre: en un minuto, de 95.080 a 155.804.
+
+**Por qué**: `get_library_for_classid` (`dlls/combase/roapi.c`) abre en el registro la clave de la clase, lee dos veces qué DLL la tiene y,
+si todo va bien, sale sin cerrarla. Solo la cerraba en caso de error.
+
+**El cambio**: la clave se cierra siempre, y la DLL de cada clase encontrada en el registro se recuerda mientras vive el proceso. Lo que no
+se encuentra se vuelve a mirar, como antes, y lo que un juego trae en su manifiesto va por delante, como antes.
+
+**Cómo se midió**: en el PC, con [clase_winrt.c](../../../docs/evidencia/r61-wine-fase0/clase_winrt.c), 5.000 peticiones seguidas: de 307 µs
+y 5.000 manejadores abiertos a 1,2 µs y ninguno; los tests de Wine `combase:roapi` y `combase:string`, iguales con los dos. En el móvil,
+[../../../docs/evidencia/r61-wine-fase0.md](../../../docs/evidencia/r61-wine-fase0.md), sección 12.
+
+**Upstream**: no he encontrado que esté arreglado, y tampoco he podido descartarlo. **No se manda como código** (arriba).
 
 ## Los que hubo
 

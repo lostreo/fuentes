@@ -1,0 +1,33 @@
+From: Lostreo <pgs@localhost>
+Subject: [PATCH] [ARM64_DYNAREC] CVTPD2PI: do not go through single precision
+ with FASTROUND=1
+
+
+Ours, for #647 of Lostreo: with BOX64_DYNAREC_FASTROUND=1 (the default, and what
+the app sets) CVTPD2PI rounded the two doubles, narrowed them to single
+precision with FCVTXN and converted those, so any integer over 24 bits came out
+wrong: 16777217.0 gave 16777218 and 123456789.5, 123456792. Go through int64
+with SQXTN, as CVTTPD2PI and CVTPD2DQ do; out of range values still saturate, as
+FASTROUND=1 does everywhere. FASTROUND=0 was right already. Measured against an
+x86 with tools/runtime-diagnostics/box64/sseconv647.c. Upstream main still has it
+(526c3176, 2026-12-22). No Date: header, so that it does not move
+SOURCE_DATE_EPOCH (#586).
+---
+
+diff --git a/src/dynarec/arm64/dynarec_arm64_660f.c b/src/dynarec/arm64/dynarec_arm64_660f.c
+--- a/src/dynarec/arm64/dynarec_arm64_660f.c
++++ b/src/dynarec/arm64/dynarec_arm64_660f.c
+@@ -268,9 +268,11 @@
+             if(BOX64ENV(dynarec_fastround)) {
+                 u8 = sse_setround(dyn, ninst, x1, x2, x3);
+                 VFRINTIDQ(q0, v1);
+-                FCVTXN(q0, q0);
+                 x87_restoreround(dyn, ninst, u8);
+-                VFCVTZSS(q0, q0);
++                // [pgs #647] Por int64, como CVTTPD2PI y CVTPD2DQ: por float (FCVTXN) se perdia lo que pasa de 24 bits
++                // (16777217.0 daba 16777218).
++                VFCVTZSQD(q0, q0);
++                SQXTN_32(q0, q0);
+             } else {
+                 u8 = sse_setround(dyn, ninst, x1, x2, x3);
+                 if(cpuext.frintts) {
